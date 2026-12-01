@@ -244,6 +244,27 @@ FALLBACK_ORDER = {
     "general": ("general", "codigo", "rapida"),
 }
 
+CATEGORIES = ("vision", "codigo", "compleja", "rapida", "general")
+
+# El cliente puede pedir un alias con "model": "<alias>" para saltarse el
+# clasificador. La cadena solo avanza si el preferido falla o esta en pausa.
+FORCED_CHAINS = {
+    "kimi": ("codigo", (
+        "nvidia/moonshotai/kimi-k3.1-pro",                # #1 calidad, ~1.5 tok/s
+        "nvidia/nvidia/nemotron-3-ultra-550b-a55b",
+        "google/gemini-3.8-flash",
+    )),
+    "nemotron": ("codigo", (
+        "nvidia/nvidia/nemotron-3-ultra-550b-a55b",
+        "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+        "google/gemini-3.8-flash",
+    )),
+    "gemini": ("general", (
+        "google/gemini-3.8-flash",
+        "google/gemini-3.5-flash-lite",
+    )),
+}
+
 # modelo -> epoch hasta el que esta en pausa
 EN_PAUSA = {}
 _PAUSA_LOCK = threading.Lock()
@@ -269,6 +290,38 @@ def candidate_models(category, has_tools=False):
             seen.add(model)
             chain.append((model, cat))
     return chain
+
+
+def _forced_chain(models, category, has_tools):
+    with _TOOL_LOCK:
+        incapable = set(TOOL_INCAPABLE) if has_tools else set()
+    return [(model, category) for model in models if model not in incapable]
+
+
+def resolve_requested(requested, has_tools=False):
+    """Interpreta el campo "model" de la peticion.
+
+    Devuelve None para "auto" (clasificar), ("categoria", cat, cadena) si el
+    cliente pidio una categoria o un alias, ("modelo", cat, cadena) si pidio
+    un modelo exacto, o "desconocido".
+    """
+    req = (requested or "auto").strip()
+    if req.lower().startswith("force/"):
+        req = req[len("force/"):]
+    if req.lower().startswith("mi-router/"):
+        req = req[len("mi-router/"):]
+    low = req.lower()
+    if low in ("", "auto"):
+        return None
+    if low in FORCED_CHAINS:
+        category, models = FORCED_CHAINS[low]
+        return "categoria", category, _forced_chain(models, category, has_tools)
+    if low in CATEGORIES:
+        return "categoria", low, candidate_models(low, has_tools)
+    for category, models in ROUTES.items():
+        if req in models:
+            return "modelo", category, _forced_chain([req], category, has_tools)
+    return "desconocido"
 
 
 # --------------------------------------------------------------------------
@@ -424,6 +477,17 @@ def models_list():
         "capabilities": {"vision": True, "tools": True},
         "paused_seconds": 0,
     }]
+    for alias, (cat, models) in FORCED_CHAINS.items():
+        entries.append({
+            "id": alias,
+            "object": "model",
+            "created": now,
+            "owned_by": "mi-router",
+            "categories": [cat],
+            "capabilities": {"vision": cat == "vision", "tools": True},
+            "target": models[0],
+            "paused_seconds": paused_remaining(models[0]),
+        })
     for model, cats in categories.items():
         entries.append({
             "id": model,
@@ -875,6 +939,7 @@ class RouterHandler(BaseHTTPRequestHandler):
                 "state_path": STATE_PATH,
                 "paused": paused,
                 "stats": stats_snapshot(),
+                "forced_models": sorted(FORCED_CHAINS),
                 "routes": ROUTES,
             })
             return
@@ -928,14 +993,25 @@ class RouterHandler(BaseHTTPRequestHandler):
             return
 
         messages = payload.get("messages") or []
-        category, source = classify(messages)
-        self.router_source = source
         want_stream = bool(payload.get("stream"))
         has_tools = bool(payload.get("tools"))
 
+        requested = payload.get("model")
+        resolved = resolve_requested(requested, has_tools)
+        if resolved == "desconocido":
+            log(f"MODELO desconocido {requested!r}; clasifico normal")
+            resolved = None
+        if resolved:
+            _, category, chain = resolved
+            source = "forzado"
+        else:
+            category, source = classify(messages)
+            chain = candidate_models(category, has_tools)
+        self.router_source = source
+
         def collect():
             found, waiting = [], []
-            for model, route_cat in candidate_models(category, has_tools):
+            for model, route_cat in chain:
                 left = paused_remaining(model)
                 if left:
                     waiting.append({"model": model, "retry_in": left})
@@ -946,13 +1022,12 @@ class RouterHandler(BaseHTTPRequestHandler):
         candidates, skipped = collect()
         log(f"POST /v1/chat/completions cat={category} fuente={source} "
             f"stream={want_stream} tools={has_tools} "
-            f"candidatos={len(candidates)}")
+            f"pedido={requested!r} candidatos={len(candidates)}")
 
         if not candidates:
             # Todos en pausa: esperar al que menos le falta y probarlo igual,
             # en vez de devolver 503 al instante.
-            paused = [(m, c, paused_remaining(m))
-                      for m, c in candidate_models(category, has_tools)]
+            paused = [(m, c, paused_remaining(m)) for m, c in chain]
             paused = [p for p in paused if p[2] > 0]
             if paused:
                 model, route_cat, wait = min(paused, key=lambda p: p[2])

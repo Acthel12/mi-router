@@ -24,6 +24,45 @@
             "context": 131072,
             "output": 32000
           }
+        },
+        "kimi": {
+          "modelID": "kimi",
+          "name": "Kimi K3.1 Pro (lento, toda la noche)",
+          "capabilities": {
+            "tools": true,
+            "input": ["text"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 131072,
+            "output": 32000
+          }
+        },
+        "nemotron": {
+          "modelID": "nemotron",
+          "name": "Nemotron 3 Ultra 550B (forzado)",
+          "capabilities": {
+            "tools": true,
+            "input": ["text"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 131072,
+            "output": 32000
+          }
+        },
+        "gemini": {
+          "modelID": "gemini",
+          "name": "Gemini 3.8 Flash (forzado)",
+          "capabilities": {
+            "tools": true,
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 131072,
+            "output": 32000
+          }
         }
       }
     }
