@@ -14,7 +14,7 @@
       "models": {
         "auto": {
           "modelID": "auto",
-          "name": "Auto (vision / compleja / general)",
+          "name": "Auto (visión, código, compleja, rápida y general)",
           "capabilities": {
             "tools": true,
             "input": ["text", "image"],
