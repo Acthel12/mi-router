@@ -250,6 +250,15 @@ FALLBACK_ORDER = {
 
 CATEGORIES = ("vision", "codigo", "compleja", "rapida", "general")
 
+# Modelos que gastan parte del presupuesto en razonamiento oculto
+# (reasoning_content). Con un max_tokens bajo terminan sin texto visible.
+REASONING_MODELS = {
+    "nvidia/moonshotai/kimi-k3.1-pro",
+    "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+}
+REASONING_MIN_TOKENS = int(
+    os.environ.get("ROUTER_REASONING_MIN_TOKENS", "2048"))
+
 # El cliente puede pedir un alias con "model": "<alias>" para saltarse el
 # clasificador. La cadena solo avanza si el preferido falla o esta en pausa.
 FORCED_CHAINS = {
@@ -612,6 +621,41 @@ def empty_length_response(raw):
     choice = choices[0]
     content = (choice.get("message") or {}).get("content")
     return not content and choice.get("finish_reason") == "length"
+
+
+def token_key(payload):
+    """Nombre del campo de presupuesto que uso el cliente."""
+    return ("max_completion_tokens" if "max_completion_tokens" in payload
+            else "max_tokens")
+
+
+def token_budget(payload, key):
+    """Presupuesto numerico del cliente, o None si no lo mando."""
+    raw = payload.get(key)
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def reasoning_payload(payload, model):
+    """Copia con presupuesto suficiente si el modelo razona.
+
+    Kimi y los Nemotron de razonamiento gastan cientos de tokens pensando
+    antes de escribir; con 120 se quedan sin texto visible.
+    """
+    if model not in REASONING_MODELS or REASONING_MIN_TOKENS <= 0:
+        return payload
+    key = token_key(payload)
+    actual = token_budget(payload, key)
+    if actual is None or actual < 0 or actual >= REASONING_MIN_TOKENS:
+        return payload
+    fixed = dict(payload)
+    fixed[key] = REASONING_MIN_TOKENS
+    log(f"MAX_TOKENS {model}: {actual} -> {REASONING_MIN_TOKENS} (razona)")
+    return fixed
 
 
 def extract_text(messages):
@@ -1130,8 +1174,9 @@ class RouterHandler(BaseHTTPRequestHandler):
                                "error": "limite de concurrencia del proveedor"})
                 continue
             try:
+                upstream_payload = reasoning_payload(payload, model)
                 try:
-                    resp = upstream_call(model, payload)
+                    resp = upstream_call(model, upstream_payload)
                 except urllib.error.HTTPError as exc:
                     detail = ""
                     try:
@@ -1161,10 +1206,11 @@ class RouterHandler(BaseHTTPRequestHandler):
                     continue
 
                 if want_stream:
-                    handled = self._stream(resp, model, category, started)
+                    handled = self._stream(resp, model, category, started,
+                                           upstream_payload)
                 else:
                     handled = self._buffered(resp, model, category, started,
-                                             payload)
+                                             upstream_payload)
 
                 if handled:
                     record_stat(model, True, time.time() - started)
@@ -1245,8 +1291,14 @@ class RouterHandler(BaseHTTPRequestHandler):
         })
         return True
 
-    def _stream(self, resp, model, category, started):
-        """Reenvia SSE. True si la respuesta fue valida."""
+    def _stream(self, resp, model, category, started, payload=None):
+        """Reenvia SSE. True si la respuesta fue valida.
+
+        Los deltas se reenvian al momento, pero el cierre (finish_reason y
+        [DONE]) se retiene hasta saber si hubo texto visible. Si el modelo se
+        quedo sin presupuesto razonando, se reintenta una vez con mas tokens
+        dentro del mismo stream y el cliente no nota el corte.
+        """
         # Leemos hasta la primera linea (o EOF) para detectar errores JSON
         # antes de comprometer las cabeceras SSE.
         probe = b""
@@ -1289,14 +1341,83 @@ class RouterHandler(BaseHTTPRequestHandler):
             self.wfile.write(b"\r\n")
             self.wfile.flush()
 
+        estado = {"texto": False, "fin": None, "fin_linea": None,
+                  "cola": b""}
+
+        def enviar(linea):
+            write_chunk(linea + b"\n\n")
+
+        def procesar(raw):
+            """Parte el SSE en lineas: deltas fuera, cierre retenido."""
+            estado["cola"] += raw
+            while b"\n" in estado["cola"]:
+                linea, estado["cola"] = estado["cola"].split(b"\n", 1)
+                linea = linea.strip()
+                if not linea.startswith(b"data:"):
+                    continue  # comentarios y keepalive
+                dato = linea[5:].strip()
+                if dato == b"[DONE]":
+                    continue
+                try:
+                    obj = json.loads(dato)
+                except Exception:
+                    enviar(linea)
+                    continue
+                fin, texto = None, False
+                for eleccion in obj.get("choices") or []:
+                    delta = eleccion.get("delta") or {}
+                    if delta.get("content"):
+                        texto = True
+                    if eleccion.get("finish_reason"):
+                        fin = eleccion["finish_reason"]
+                if fin and not texto:
+                    estado["fin"], estado["fin_linea"] = fin, linea
+                    continue
+                if texto:
+                    estado["texto"] = True
+                enviar(linea)
+
+        def bombear(stream):
+            while True:
+                trozo = stream.read(8192)
+                if not trozo:
+                    break
+                procesar(trozo)
+            if estado["cola"].strip():
+                procesar(b"\n")
+
+        intentos = 0
         try:
             if probe:
-                write_chunk(probe)
+                procesar(probe)
             while True:
-                chunk = resp.read(8192)
-                if not chunk:
+                intentos += 1
+                bombear(resp)
+                resp.close()
+                if (estado["texto"] or intentos > 1 or not payload
+                        or estado["fin"] != "length"):
                     break
-                write_chunk(chunk)
+                clave = token_key(payload)
+                actual = token_budget(payload, clave)
+                if actual is None or actual < 0:
+                    break
+                nuevo = min(8192, max(REASONING_MIN_TOKENS, actual * 2))
+                if nuevo <= actual:
+                    break
+                log(f"REINTENTO stream {model}: sin contenido (length), "
+                    f"{clave} {actual}->{nuevo}")
+                payload = dict(payload)
+                payload[clave] = nuevo
+                estado["fin"], estado["fin_linea"] = None, None
+                try:
+                    resp = upstream_call(model, payload)
+                except Exception as exc:
+                    log(f"REINTENTO stream {model} fallo: "
+                        f"{type(exc).__name__}: {exc}")
+                    break
+            if estado["texto"] and estado["fin_linea"]:
+                enviar(estado["fin_linea"])
+            write_chunk(b"data: [DONE]\n\n")
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):

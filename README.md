@@ -71,6 +71,21 @@ Se mira la última entrada, no todo el historial:
 - `ROUTER_SHUTDOWN_GRACE` (30 s)
 - `ROUTER_CLASSIFIER_MODEL`, `ROUTER_CLASSIFIER_FALLBACK`
 - `ROUTER_CONCURRENCY_GOOGLE|NVIDIA|OPENROUTER|POLLINATIONS`
+- `ROUTER_REASONING_MIN_TOKENS` (2048; `0` lo desactiva)
+
+### Modelos que razonan
+
+Kimi y los Nemotron de razonamiento gastan cientos de tokens en
+`reasoning_content` antes de escribir. Con `max_tokens` bajo devolvían
+contenido vacío:
+
+- Si el cliente pide menos de 2048 tokens, el router sube el presupuesto solo
+  para esos modelos.
+- En streaming, el cierre (`finish_reason` y `[DONE]`) se retiene y, si no
+  llegó ni una letra visible y el corte fue por `length`, se reintenta una vez
+  con el doble de presupuesto dentro del mismo stream.
+- En modo normal ya se reintentaba; ahora lo hace con el mismo criterio.
+- `max_tokens: -1` (ilimitado) no se toca.
 
 Las credenciales se leen en solo lectura desde
 `~/.local/share/opencode/opencode.db`; no se guardan aquí.
