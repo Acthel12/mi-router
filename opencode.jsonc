@@ -27,7 +27,7 @@
         },
         "kimi": {
           "modelID": "kimi",
-          "name": "Kimi K3.1 Pro (lento, toda la noche)",
+          "name": "Kimi K3.1 Pro (lento, forzado)",
           "capabilities": {
             "tools": true,
             "input": ["text"],

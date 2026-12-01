@@ -8,7 +8,6 @@ en `http://127.0.0.1:4000` y elige modelo automáticamente según la petición.
 | Archivo | Qué es |
 |---|---|
 | `router.py` | Implementación completa |
-| `overnight.sh` | Lanzador de tareas autónomas (Kimi por defecto) |
 | `mi-router.service` | Unidad systemd de usuario (copia de referencia) |
 | `opencode.jsonc` | Config del provider `mi-router` (copia de referencia) |
 | `router.log` | Log con rotación (5 MB × 2) |
@@ -51,25 +50,6 @@ El campo `"model"` acepta alias además de `auto`:
 | `codigo`, `compleja`, `rapida`, `general`, `vision` | Esa categoría con su cadena normal |
 
 También acepta un ID exacto de las rutas, p. ej. `nvidia/moonshotai/kimi-k3.1-pro`.
-
-## Trabajo nocturno con Kimi
-
-`overnight.sh` lanza OpenCode en modo agente, sin interfaz y con auto-aprobación:
-
-```bash
-chmod +x overnight.sh
-./overnight.sh "Revisa el proyecto y arregla los tests que fallan"
-./overnight.sh --dir ~/Proyectos/mi-app --hours 10 tarea.md
-./overnight.sh --dir ~/Proyectos/mi-app --worktree kimi-noche tarea.md
-```
-
-- Corre en segundo plano (`setsid`): sobrevive al cierre de la terminal.
-- Log en `<dir>/.overnight/`; para seguirlo: `tail -f .overnight/*.log`.
-- `timeout` corta el trabajo a las N horas (8 por defecto).
-- `--worktree` aísla los cambios en una rama/worktree de git (recomendado).
-
-Kimi va a ~1.5–2 tok/s: lento pero constante. Consume cuota de NVIDIA
-(~1000 req/mes compartidas con los demás modelos de ese proveedor).
 
 ## Configuración por entorno
 

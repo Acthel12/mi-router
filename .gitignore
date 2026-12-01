@@ -4,7 +4,6 @@ router.log.*
 router-state.json
 *.log
 *.bak
-.overnight/
 
 # Python
 __pycache__/
