@@ -1,0 +1,21 @@
+[Unit]
+Description=OpenCode local model router (mi-router)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Proyectos/mi-router
+ExecStart=/usr/bin/python3 %h/Proyectos/mi-router/router.py
+Environment=PYTHONUNBUFFERED=1
+Restart=always
+RestartSec=3
+# Deja terminar las peticiones en curso antes de matar (SIGTERM limpio).
+TimeoutStopSec=45
+# El log con rotacion lo escribe el propio router; systemd solo guarda el
+# stdout/stderr en el journal para diagnostico inmediato.
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

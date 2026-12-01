@@ -1,0 +1,1217 @@
+#!/usr/bin/env python3
+"""
+router.py - proxy local de enrutado para OpenCode.
+
+Expone una API compatible con OpenAI en http://127.0.0.1:4000:
+
+    GET  /v1/models            (tambien /models)
+    POST /v1/chat/completions  (soporta stream=true)
+    GET  /health               (estado de las pausas)
+
+Clasifica cada peticion en "vision", "codigo", "compleja", "rapida" o
+"general" consultando primero un modelo barato (gemini-3.5-flash-lite) con
+timeout corto. Si ese clasificador no responde, vuelve a las reglas por
+keywords, sin bloquear la peticion. Las imagenes se detectan por regla.
+
+Elige el primer modelo disponible y hace fallback dentro de la categoria y
+luego en categorias de respaldo. Solo el clasificador tiene timeout corto: si
+no responde en 3 s, usa las reglas por keywords.
+
+Proveedores: Gemini (Google AI Studio), NVIDIA NIM, OpenRouter (:free) y
+Pollinations (keyless).
+
+Solo libreria estandar de Python.
+"""
+
+import hashlib
+import json
+import os
+import re
+import signal
+import threading
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+# --------------------------------------------------------------------------
+# Configuracion
+# --------------------------------------------------------------------------
+
+HOST = os.environ.get("ROUTER_HOST", "127.0.0.1")
+PORT = int(os.environ.get("ROUTER_PORT", "4000"))
+
+OPENROUTER_BASE = os.environ.get("ROUTER_OPENROUTER_BASE", "https://openrouter.ai/api/v1")
+OPENROUTER_KEY = os.environ.get("ROUTER_OPENROUTER_KEY", "sk-or-v1-TU_CLAVE_DE_OPENROUTER_AQUI")
+
+# Gemini (Google AI Studio) expone una API compatible con OpenAI.
+GEMINI_BASE = os.environ.get(
+    "ROUTER_GEMINI_BASE",
+    "https://generativelanguage.googleapis.com/v1beta/openai",
+)
+GEMINI_KEY = os.environ.get("ROUTER_GEMINI_KEY", "TU_CLAVE_DE_GOOGLE_AQUI")
+
+# NVIDIA NIM (build.nvidia.com) - OpenAI-compatible
+NVIDIA_BASE = os.environ.get(
+    "ROUTER_NVIDIA_BASE",
+    "https://integrate.api.nvidia.com/v1",
+)
+NVIDIA_KEY = os.environ.get("ROUTER_NVIDIA_KEY", "nvapi-TU_CLAVE_NVIDIA_AQUI")
+
+# Pollinations (keyless, OpenAI-compatible) - ultimo recurso sin credencial.
+POLLINATIONS_BASE = os.environ.get(
+    "ROUTER_POLLINATIONS_BASE",
+    "https://text.pollinations.ai/openai",
+)
+
+
+def resolve_key_from_opencode(placeholder, integration_id):
+    """Si sigue el placeholder, reutiliza la credencial que OpenCode guardo.
+
+    Asi el secreto no se duplica en este archivo. Solo lectura.
+    """
+    if not placeholder.endswith("AQUI"):
+        return placeholder, "env"
+    db = os.path.expanduser("~/.local/share/opencode/opencode.db")
+    if not os.path.exists(db):
+        return placeholder, "env"
+    try:
+        import sqlite3
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            row = con.execute(
+                "select value from credential "
+                "where integration_id = ? and active = 1 limit 1",
+                (integration_id,),
+            ).fetchone()
+        finally:
+            con.close()
+        if row and row[0]:
+            stored = json.loads(row[0]).get("key")
+            if stored:
+                return stored, "opencode.db"
+    except Exception as exc:
+        print(f"No se pudo leer la credencial {integration_id} desde OpenCode: {exc}",
+              flush=True)
+    return placeholder, "env"
+
+
+OPENROUTER_KEY, OPENROUTER_KEY_SOURCE = resolve_key_from_opencode(OPENROUTER_KEY, "openrouter")
+GEMINI_KEY, GEMINI_KEY_SOURCE = resolve_key_from_opencode(GEMINI_KEY, "google")
+NVIDIA_KEY, NVIDIA_KEY_SOURCE = resolve_key_from_opencode(NVIDIA_KEY, "nvidia")
+
+COOLDOWN = int(os.environ.get("ROUTER_COOLDOWN", "300"))  # pausa base
+MAX_COOLDOWN = int(os.environ.get("ROUTER_MAX_COOLDOWN", "3600"))
+REQUEST_TIMEOUT = int(os.environ.get("ROUTER_TIMEOUT", "300"))
+
+# El unico componente con timeout corto es el clasificador inteligente.
+# Los modelos de inferencia usan REQUEST_TIMEOUT completo, sin recortes.
+#
+# Clasificador inteligente: modelos baratos en cadena, timeout corto y cache.
+CLASSIFIER_MODELS = [
+    os.environ.get("ROUTER_CLASSIFIER_MODEL", "google/gemini-3.5-flash-lite"),
+    os.environ.get("ROUTER_CLASSIFIER_FALLBACK",
+                   "nvidia/nvidia/nemotron-3.5-bolt-e4b"),
+]
+CLASSIFIER_TIMEOUT = float(os.environ.get("ROUTER_CLASSIFIER_TIMEOUT", "3"))
+CLASSIFIER_CACHE_TTL = int(os.environ.get("ROUTER_CLASSIFIER_CACHE_TTL", "3600"))
+
+# Log con rotacion propia (no depende de logrotate ni del journal).
+# Por defecto, junto al propio script para que la carpeta sea autocontenida.
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+LOG_PATH = os.environ.get("ROUTER_LOG", os.path.join(BASE_DIR, "router.log"))
+LOG_MAX_BYTES = int(os.environ.get("ROUTER_LOG_MAX_BYTES", str(5 * 1024 * 1024)))
+LOG_BACKUPS = max(1, int(os.environ.get("ROUTER_LOG_BACKUPS", "2")))
+
+# Estado persistente: pausas, estadisticas y modelos sin soporte de tools.
+STATE_PATH = os.environ.get(
+    "ROUTER_STATE",
+    os.path.join(BASE_DIR, "router-state.json"),
+)
+
+# Si todos los modelos estan en pausa, esperar como maximo esto y probar uno.
+MAX_PAUSE_WAIT = int(os.environ.get("ROUTER_MAX_PAUSE_WAIT", "10"))
+
+# Tamano maximo del cuerpo de una peticion (10 MB por defecto).
+MAX_PAYLOAD_BYTES = int(os.environ.get("ROUTER_MAX_PAYLOAD_BYTES",
+                                       str(10 * 1024 * 1024)))
+
+# Segundos que se esperan a las peticiones en curso al apagar (SIGTERM).
+SHUTDOWN_GRACE = int(os.environ.get("ROUTER_SHUTDOWN_GRACE", "30"))
+
+# Apagado ordenado: el handler de la senal para de aceptar y espera.
+_SHUTTING_DOWN = threading.Event()
+_ACTIVE_COUNT = 0
+_ACTIVE_COND = threading.Condition()
+
+
+def begin_request():
+    global _ACTIVE_COUNT
+    with _ACTIVE_COND:
+        _ACTIVE_COUNT += 1
+
+
+def end_request():
+    global _ACTIVE_COUNT
+    with _ACTIVE_COND:
+        _ACTIVE_COUNT -= 1
+        _ACTIVE_COND.notify_all()
+
+
+def active_requests():
+    with _ACTIVE_COND:
+        return _ACTIVE_COUNT
+
+# Limite de peticiones simultaneas por proveedor (protege los free tiers).
+PROVIDER_CONCURRENCY = {
+    "google": int(os.environ.get("ROUTER_CONCURRENCY_GOOGLE", "4")),
+    "nvidia": int(os.environ.get("ROUTER_CONCURRENCY_NVIDIA", "2")),
+    "openrouter": int(os.environ.get("ROUTER_CONCURRENCY_OPENROUTER", "2")),
+    "pollinations": int(os.environ.get("ROUTER_CONCURRENCY_POLLINATIONS", "1")),
+}
+PROVIDER_ACQUIRE_TIMEOUT = int(
+    os.environ.get("ROUTER_PROVIDER_ACQUIRE_TIMEOUT", "60")
+)
+_PROVIDER_SEMS = {
+    kind: threading.BoundedSemaphore(max(1, limit))
+    for kind, limit in PROVIDER_CONCURRENCY.items()
+}
+
+# Patrones con limites de palabra: evitan falsos positivos como "api" dentro
+# de "rapido" o "funcion" dentro de "funcionan".
+COMPLEJA_RE = re.compile("|".join((
+    r"\barquitectura\b", r"\barchitecture\b",
+    r"\bplan(?:es|ificar|ificacion|ificación)?\b",
+    r"\brefactor(?:izar|izacion|ización)?\b",
+    r"\berror(?:es)?\b", r"\bbugs?\b",
+    r"\boptimiza(?:r|cion|ción)?\b",
+    r"\banaliza(?:r|sis|mos)?\b", r"\banálisis\b",
+    r"\bdiseña(?:r|do|mos)?\b",
+    r"\bdepura(?:r|cion|ción)?\b", r"\bdebug\b", r"\bfix\b",
+)))
+
+# IDs verificados contra cada API. Orden = mejor a peor segun Artificial
+# Analysis Intelligence Index v5.0.2 (nov 2026): Kimi K3.1 Pro #1 open (47),
+# Tencent Hy4 (35), DeepSeek V4.1 Flash (32).
+ROUTES = {
+    "vision": [
+        "google/gemini-3.8-flash",                        # multimodal nativo
+        "google/gemini-3.5-flash-lite",
+        "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b",  # VL 120B (doble prefijo)
+        "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+        "openrouter/nvidia/nemotron-3.5-super-vl:free",
+    ],
+    "codigo": [
+        "nvidia/nvidia/nemotron-3-ultra-550b-a55b",       # 550B, ~3s real
+        "google/gemini-3.8-flash",
+        "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+        "nvidia/moonshotai/kimi-k3.1-pro",                # #1 calidad, pero ~1.5 tok/s
+        "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
+    ],
+    "compleja": [
+        "nvidia/nvidia/nemotron-3-ultra-550b-a55b",
+        "google/gemini-3.8-flash",
+        "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+        "nvidia/moonshotai/kimi-k3.1-pro",                # #1 calidad, pero ~1.5 tok/s
+        "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
+        "openrouter/baidu/ernie-5.5-flash-preview:free",
+    ],
+    "rapida": [
+        "google/gemini-3.5-flash-lite",
+        "nvidia/nvidia/nemotron-3.5-bolt-e4b",            # latencia ultrabaja
+        "openrouter/google/gemma-4-26b-a4b-it:free",
+        "pollinations/openai-fast",                       # keyless, sin credencial
+    ],
+    "general": [
+        "google/gemini-3.5-flash-lite",
+        "google/gemini-3.8-flash",
+        "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",   # verificado OK (~100 tok/s)
+        "openrouter/baidu/ernie-5.5-flash-preview:free",
+        "openrouter/google/gemma-4-31b-it:free",
+        "pollinations/openai-fast",                       # keyless, sin credencial
+    ],
+}
+
+# Cadena de respaldo si todos los modelos de la categoria elegida fallan.
+# Para vision solo se reutilizan modelos multimodales de Google.
+FALLBACK_ORDER = {
+    "vision": ("vision", "general"),
+    "codigo": ("codigo", "compleja", "general"),
+    "compleja": ("compleja", "codigo", "general"),
+    "rapida": ("rapida", "general", "codigo"),
+    "general": ("general", "codigo", "rapida"),
+}
+
+# modelo -> epoch hasta el que esta en pausa
+EN_PAUSA = {}
+_PAUSA_LOCK = threading.Lock()
+
+# Modelos que rechazaron peticiones con "tools": se omiten si hay tools.
+TOOL_INCAPABLE = set()
+_TOOL_LOCK = threading.Lock()
+
+
+def candidate_models(category, has_tools=False):
+    """Modelos a intentar: la categoria elegida y luego sus respaldos."""
+    seen = set()
+    chain = []
+    with _TOOL_LOCK:
+        incapable = set(TOOL_INCAPABLE) if has_tools else set()
+    for cat in FALLBACK_ORDER.get(category, (category,)):
+        for model in ROUTES.get(cat, ()):
+            if category == "vision" and cat != "vision" \
+                    and not model.startswith("google/"):
+                continue
+            if model in seen or model in incapable:
+                continue
+            seen.add(model)
+            chain.append((model, cat))
+    return chain
+
+
+# --------------------------------------------------------------------------
+# Utilidades
+# --------------------------------------------------------------------------
+
+_LOG_LOCK = threading.Lock()
+
+
+def _write_log(line):
+    with _LOG_LOCK:
+        if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) >= LOG_MAX_BYTES:
+            for i in range(LOG_BACKUPS - 1, 0, -1):
+                src = f"{LOG_PATH}.{i}"
+                dst = f"{LOG_PATH}.{i + 1}"
+                if os.path.exists(src):
+                    os.replace(src, dst)
+            os.replace(LOG_PATH, f"{LOG_PATH}.1")
+        with open(LOG_PATH, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+
+
+def log(msg):
+    line = f"[{time.strftime('%H:%M:%S')}] {msg}"
+    print(line, flush=True)
+    try:
+        _write_log(line)
+    except Exception:
+        pass
+
+
+def paused_remaining(model):
+    """Segundos que le quedan de pausa a un modelo (0 si esta libre)."""
+    with _PAUSA_LOCK:
+        until = EN_PAUSA.get(model)
+        if until is None:
+            return 0
+        left = until - time.time()
+        if left <= 0:
+            EN_PAUSA.pop(model, None)
+            return 0
+        return int(left)
+
+
+def set_pause(model, reason, seconds=None):
+    seconds = COOLDOWN if seconds is None else int(seconds)
+    with _PAUSA_LOCK:
+        EN_PAUSA[model] = time.time() + seconds
+    log(f"PAUSA {model} durante {seconds}s -> {reason}")
+    save_state()
+
+
+def retry_hint_seconds(headers, body):
+    """Segundos de espera que pide el proveedor (Retry-After / retryDelay).
+
+    Google free tier responde 429 con 'retryDelay: 15s' o 'Please retry in 15s';
+    OpenRouter usa la cabecera Retry-After. Se respeta el valor exacto.
+    """
+    value = headers.get("Retry-After") if headers else None
+    if value:
+        try:
+            return float(value)
+        except ValueError:
+            pass
+        # Algunos proveedores mandan una fecha HTTP en vez de segundos.
+        try:
+            when = parsedate_to_datetime(value)
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+            return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+        except Exception:
+            pass
+    if body:
+        match = re.search(r'"retryDelay"\s*:\s*"?(\d+(?:\.\d+)?)s', body)
+        if not match:
+            match = re.search(r"retry (?:in|after) (\d+(?:\.\d+)?)s",
+                              body, re.IGNORECASE)
+        if match:
+            return float(match.group(1))
+    return None
+
+
+def pause_seconds_for(status, headers, body):
+    """Cuanto pausar un modelo segun el tipo de error.
+
+    400/422 suelen ser del payload (p. ej. una imagen enviada a un modelo de
+    texto): pausa corta para no castigar al modelo. 401/403/404 = clave o
+    modelo invalido: una hora. 429/402 respetan el retry que pida el
+    proveedor. 5xx y timeouts usan la pausa base.
+    """
+    if status in (400, 413, 422):
+        return 30
+    if status in (401, 403, 404):
+        return 3600
+    hint = retry_hint_seconds(headers, body)
+    if hint is not None:
+        return int(max(5, min(hint, MAX_COOLDOWN)))
+    if status in (402, 429):
+        return 60
+    return COOLDOWN
+
+
+STATS = {}
+_STATS_LOCK = threading.Lock()
+
+
+def record_stat(model, ok, seconds, error=None):
+    with _STATS_LOCK:
+        item = STATS.setdefault(model, {
+            "ok": 0, "fail": 0, "total_s": 0.0,
+            "last_ok": None, "last_error": None,
+        })
+        if ok:
+            item["ok"] += 1
+            item["total_s"] += seconds
+            item["last_ok"] = time.time()
+        else:
+            item["fail"] += 1
+            item["last_error"] = (error or "")[:160]
+    save_state()
+
+
+def stats_snapshot():
+    with _STATS_LOCK:
+        out = {}
+        for model, s in STATS.items():
+            out[model] = {
+                "ok": s["ok"],
+                "fail": s["fail"],
+                "avg_ok_s": round(s["total_s"] / s["ok"], 2) if s["ok"] else None,
+                "last_ok": (time.strftime("%H:%M:%S", time.localtime(s["last_ok"]))
+                            if s["last_ok"] else None),
+                "last_error": s["last_error"],
+            }
+        return out
+
+
+def models_list():
+    """Modelos reales del router con categoria y capacidades."""
+    now = int(time.time())
+    with _TOOL_LOCK:
+        incapable = set(TOOL_INCAPABLE)
+    categories = {}
+    for cat, models in ROUTES.items():
+        for model in models:
+            categories.setdefault(model, set()).add(cat)
+    entries = [{
+        "id": "auto",
+        "object": "model",
+        "created": now,
+        "owned_by": "mi-router",
+        "categories": ["auto"],
+        "capabilities": {"vision": True, "tools": True},
+        "paused_seconds": 0,
+    }]
+    for model, cats in categories.items():
+        entries.append({
+            "id": model,
+            "object": "model",
+            "created": now,
+            "owned_by": split_model(model)[2] or model.split("/")[0],
+            "categories": sorted(cats),
+            "capabilities": {
+                "vision": "vision" in cats,
+                "tools": model not in incapable,
+            },
+            "paused_seconds": paused_remaining(model),
+        })
+    return entries
+
+
+_STATE_LOCK = threading.Lock()
+
+
+def load_state():
+    """Restaura pausas, estadisticas y modelos sin tools desde el JSON."""
+    try:
+        with open(STATE_PATH, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        return
+    except Exception as exc:
+        log(f"Estado no cargado ({type(exc).__name__}: {exc})")
+        return
+    now = time.time()
+    with _PAUSA_LOCK:
+        for model, until in (data.get("paused") or {}).items():
+            if isinstance(until, (int, float)) and until > now:
+                EN_PAUSA[model] = until
+    with _STATS_LOCK:
+        for model, item in (data.get("stats") or {}).items():
+            if not isinstance(item, dict):
+                continue
+            STATS[model] = {
+                "ok": int(item.get("ok", 0)),
+                "fail": int(item.get("fail", 0)),
+                "total_s": float(item.get("total_s", 0.0)),
+                "last_ok": item.get("last_ok"),
+                "last_error": item.get("last_error"),
+            }
+    with _TOOL_LOCK:
+        tools = data.get("tool_incapable")
+        if isinstance(tools, list):
+            TOOL_INCAPABLE.update(tools)
+    log(f"Estado restaurado: {len(EN_PAUSA)} en pausa, "
+        f"{len(STATS)} con estadisticas, {len(TOOL_INCAPABLE)} sin tools")
+
+
+def save_state():
+    """Guarda el estado de forma atomica. Nunca interrumpe una peticion."""
+    now = time.time()
+    with _PAUSA_LOCK:
+        paused = {m: until for m, until in EN_PAUSA.items() if until > now}
+    with _STATS_LOCK:
+        stats = json.loads(json.dumps(STATS))
+    with _TOOL_LOCK:
+        tools = sorted(TOOL_INCAPABLE)
+    data = {"paused": paused, "stats": stats, "tool_incapable": tools}
+    with _STATE_LOCK:
+        tmp = f"{STATE_PATH}.tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False)
+            os.replace(tmp, STATE_PATH)
+        except Exception as exc:
+            log(f"No se pudo guardar estado: {exc}")
+
+
+def mark_tool_incapable(model, detail):
+    """Recuerda que un modelo rechazo 'tools' para no reintentarlo."""
+    with _TOOL_LOCK:
+        if model in TOOL_INCAPABLE:
+            return
+        TOOL_INCAPABLE.add(model)
+    log(f"SIN TOOLS {model}: {detail[:140]}")
+    save_state()
+
+
+def empty_length_response(raw):
+    """True si la respuesta vino vacia por quedarse sin max_tokens."""
+    try:
+        obj = json.loads(raw)
+    except Exception:
+        return False
+    choices = obj.get("choices") or []
+    if not choices:
+        return False
+    choice = choices[0]
+    content = (choice.get("message") or {}).get("content")
+    return not content and choice.get("finish_reason") == "length"
+
+
+def extract_text(messages):
+    parts = []
+    for msg in messages or []:
+        content = msg.get("content")
+        if isinstance(content, str):
+            parts.append(content)
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "text":
+                    parts.append(part.get("text") or "")
+    return "\n".join(parts)
+
+
+def extract_user_text(messages):
+    """Texto escrito por la persona, sin el prompt de sistema/plantilla.
+
+    Contarlo todo haria que cualquier peticion de OpenCode superase el umbral
+    y la categoria "general" nunca se usaria.
+    """
+    user_messages = [m for m in (messages or []) if m.get("role") == "user"]
+    text = extract_text(user_messages)
+    return text if text.strip() else extract_text(messages)
+
+
+def has_image(messages):
+    for msg in messages or []:
+        content = msg.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") in ("image_url", "image"):
+                    return True
+    return False
+
+
+CODIGO_RE = re.compile("|".join((
+    r"\bcodigos?\b", r"\bcódigos?\b", r"\bcode\b",
+    r"\bpython\b", r"\bjavascript\b", r"\btypescript\b",
+    r"\bsql\b", r"\bhtml\b", r"\bcss\b", r"\bregex\b",
+    r"\bscripts?\b", r"\bfuncion(?:es)?\b", r"\bfunción(?:es)?\b",
+    r"\bclase\b", r"\bapi\b", r"\bcompila(?:r|cion|ción)?\b",
+    r"\bnpm\b", r"\bgit\b", r"\bbash\b",
+    r"\bprograma(?:s|cion|ción)?\b",
+    r"\bbugs?\b", r"\bdepura(?:r|cion|ción)?\b", r"\bdebug\b",
+    r"\barregla(?:r)?\b", r"\btraceback\b", r"\bstacktrace\b",
+)))
+
+
+def classify_rules(messages):
+    """Clasificacion determinista. None cuando el caso es ambiguo."""
+    if has_image(messages):
+        return "vision"
+    text = extract_user_text(messages)
+    lowered = text.lower()
+    if CODIGO_RE.search(lowered):
+        return "codigo"
+    if len(text) > 2500 or COMPLEJA_RE.search(lowered):
+        return "compleja"
+    if len(text) < 150:
+        return "rapida"
+    return None
+
+
+CLASSIFIER_PROMPT = (
+    "Clasifica la peticion para elegir modelo. Responde SOLO con una palabra: "
+    "codigo, compleja, rapida o general.\n"
+    "- codigo: escribir, corregir, explicar o depurar codigo/programacion.\n"
+    "- compleja: arquitectura, analisis, planificacion o razonamiento largo.\n"
+    "- rapida: saludo, dato simple, traduccion o pregunta de una linea.\n"
+    "- general: conversacion o redaccion normal."
+)
+
+_CLASS_CACHE = {}
+_CACHE_LOCK = threading.Lock()
+_LLM_BLOCK_UNTIL = 0.0
+
+
+def _cache_get(key):
+    with _CACHE_LOCK:
+        item = _CLASS_CACHE.get(key)
+        if not item:
+            return None
+        category, ts = item
+        if time.time() - ts > CLASSIFIER_CACHE_TTL:
+            _CLASS_CACHE.pop(key, None)
+            return None
+        return category
+
+
+def _cache_put(key, category):
+    with _CACHE_LOCK:
+        if len(_CLASS_CACHE) >= 512:
+            oldest = min(_CLASS_CACHE, key=lambda k: _CLASS_CACHE[k][1])
+            _CLASS_CACHE.pop(oldest, None)
+        _CLASS_CACHE[key] = (category, time.time())
+
+
+def _parse_classification(content):
+    """Convierte la respuesta del clasificador en una categoria."""
+    # Tolerante a truncamientos ("comple", "codi", "gener"...).
+    match = re.search(
+        r"\b(codig\w*|códig\w*|complej?\w*|rapid\w*|rápid\w*|general\w*)",
+        (content or "").lower(),
+    )
+    if not match:
+        raise ValueError(f"respuesta no reconocida: {(content or '')[:60]!r}")
+    word = match.group(1)
+    if word.startswith(("codig", "códig")):
+        return "codigo"
+    if word.startswith("comple"):
+        return "compleja"
+    if word.startswith(("rapid", "rápid")):
+        return "rapida"
+    return "general"
+
+
+def classify_with_llm(text):
+    """Prueba los clasificadores en orden. None si todos fallan o tardan."""
+    global _LLM_BLOCK_UNTIL
+    if time.time() < _LLM_BLOCK_UNTIL:
+        return None
+    payload = {
+        "messages": [
+            {"role": "system", "content": CLASSIFIER_PROMPT},
+            {"role": "user", "content": text[:1500]},
+        ],
+        "max_tokens": 32,
+        "temperature": 0,
+    }
+    errors = []
+    for model in CLASSIFIER_MODELS:
+        left = paused_remaining(model)
+        if left:
+            log(f"CLASIFICADOR {model} en pausa ({left}s), salto")
+            continue
+        started = time.time()
+        try:
+            resp = upstream_call(model, payload, CLASSIFIER_TIMEOUT)
+            obj = json.loads(resp.read())
+            content = (obj.get("choices", [{}])[0]
+                       .get("message", {}).get("content") or "")
+            category = _parse_classification(content)
+            log(f"CLASIFICADOR {model} -> {category} "
+                f"({time.time() - started:.2f}s)")
+            return category
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read()[:400].decode("utf-8", "replace")
+            except Exception:
+                pass
+            wait = pause_seconds_for(exc.code, exc.headers, detail)
+            if wait > 0:
+                set_pause(model, f"clasificador HTTP {exc.code}: {detail[:120]}",
+                          wait)
+            errors.append(f"{model}: HTTP {exc.code}")
+            log(f"CLASIFICADOR {model} fallo (HTTP {exc.code}: {detail[:120]})")
+        except Exception as exc:
+            set_pause(model, f"clasificador {type(exc).__name__}: {exc}", 60)
+            errors.append(f"{model}: {type(exc).__name__}: {exc}")
+            log(f"CLASIFICADOR {model} fallo ({type(exc).__name__}: {exc})")
+    _LLM_BLOCK_UNTIL = time.time() + 60
+    log("CLASIFICADOR LLM no disponible ("
+        + "; ".join(errors)[:240] + "); uso reglas por codigo")
+    return None
+
+
+def classify(messages):
+    """Devuelve (categoria, fuente). LLM primero; keywords como respaldo."""
+    if has_image(messages):
+        return "vision", "regla"
+    text = extract_user_text(messages)
+    if not text.strip():
+        return "rapida", "heuristica"
+    key = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
+    cached = _cache_get(key)
+    if cached:
+        return cached, "cache"
+    smart = classify_with_llm(text)
+    if smart:
+        _cache_put(key, smart)
+        return smart, "llm"
+    base = classify_rules(messages)
+    if base:
+        return base, "regla"
+    return "general", "heuristica"
+
+
+def split_model(model):
+    """'google/x' -> Gemini; 'openrouter/y' -> OpenRouter; 'nvidia/z' -> NVIDIA NIM."""
+    if model.startswith("google/"):
+        return GEMINI_BASE, model[len("google/"):], "google"
+    if model.startswith("openrouter/"):
+        return OPENROUTER_BASE, model[len("openrouter/"):], "openrouter"
+    if model.startswith("nvidia/"):
+        return NVIDIA_BASE, model[len("nvidia/"):], "nvidia"
+    if model.startswith("pollinations/"):
+        return POLLINATIONS_BASE, model[len("pollinations/"):], "pollinations"
+    raise ValueError(f"Modelo sin proveedor conocido: {model}")
+
+
+def upstream_headers(kind):
+    if kind == "pollinations":
+        # Sin API key; solo el tipo de contenido.
+        return {"Content-Type": "application/json"}
+    if kind == "google":
+        return {
+            "Authorization": f"Bearer {GEMINI_KEY}",
+            "Content-Type": "application/json",
+        }
+    if kind == "nvidia":
+        return {
+            "Authorization": f"Bearer {NVIDIA_KEY}",
+            "Content-Type": "application/json",
+        }
+    return {
+        "Authorization": f"Bearer {OPENROUTER_KEY}",
+        "Content-Type": "application/json",
+        "HTTP-Referer": "http://localhost:4000",
+        "X-Title": "OpenCode Local Router",
+    }
+
+
+def upstream_call(model, payload, timeout=None):
+    base, upstream_model, kind = split_model(model)
+    body = dict(payload)
+    body["model"] = upstream_model
+    data = json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base}/chat/completions",
+        data=data,
+        headers=upstream_headers(kind),
+        method="POST",
+    )
+    return urllib.request.urlopen(req, timeout=timeout or REQUEST_TIMEOUT)
+
+
+def looks_like_error(raw):
+    """Devuelve el mensaje de error si el cuerpo es un JSON de error."""
+    if not raw:
+        return None
+    head = raw.lstrip()[:1]
+    if head != b"{":
+        return None
+    try:
+        obj = json.loads(raw)
+    except Exception:
+        return None
+    if isinstance(obj, dict) and obj.get("error"):
+        err = obj["error"]
+        if isinstance(err, dict):
+            return err.get("message") or json.dumps(err)
+        return str(err)
+    return None
+
+
+# --------------------------------------------------------------------------
+# Handler HTTP
+# --------------------------------------------------------------------------
+
+class RouterHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "OpenCodeLocalRouter/1.0"
+
+    # Silenciamos el log por defecto de BaseHTTPRequestHandler
+    def log_message(self, fmt, *args):
+        pass
+
+    # ---------------- helpers de respuesta ----------------
+
+    def send_json(self, status, obj, extra_headers=None):
+        data = json.dumps(obj).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        for key, value in (extra_headers or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def send_raw(self, status, data, content_type="application/json",
+                 extra_headers=None):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        for key, value in (extra_headers or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def router_error(self, status, message, extra_headers=None, **extra):
+        body = {"error": {"type": "router_error", "message": message}}
+        body["error"].update(extra)
+        self.send_json(status, body, extra_headers=extra_headers)
+
+    # ---------------- GET ----------------
+
+    def do_GET(self):
+        begin_request()
+        try:
+            if _SHUTTING_DOWN.is_set():
+                self.close_connection = True
+                self.router_error(503, "Router apagandose; intenta de nuevo.",
+                                  extra_headers={"Connection": "close"})
+                return
+            self._handle_get()
+        finally:
+            end_request()
+
+    def _handle_get(self):
+        path = self.path.split("?")[0].rstrip("/")
+        if path in ("/v1/models", "/models"):
+            self.send_json(200, {
+                "object": "list",
+                "data": models_list(),
+            })
+            return
+        if path in ("/health", "/v1/health"):
+            now = time.time()
+            with _PAUSA_LOCK:
+                paused = {
+                    m: max(0, int(until - now))
+                    for m, until in EN_PAUSA.items() if until > now
+                }
+            self.send_json(200, {
+                "status": "ok",
+                "cooldown_seconds": COOLDOWN,
+                "max_cooldown_seconds": MAX_COOLDOWN,
+                "request_timeout_seconds": REQUEST_TIMEOUT,
+                "classifier": {
+                    "models": CLASSIFIER_MODELS,
+                    "timeout_seconds": CLASSIFIER_TIMEOUT,
+                    "cache_ttl_seconds": CLASSIFIER_CACHE_TTL,
+                    "fallback": "reglas por keywords",
+                },
+                "fallback_order": FALLBACK_ORDER,
+                "max_pause_wait_seconds": MAX_PAUSE_WAIT,
+                "max_payload_bytes": MAX_PAYLOAD_BYTES,
+                "shutdown_grace_seconds": SHUTDOWN_GRACE,
+                "provider_concurrency": PROVIDER_CONCURRENCY,
+                "tool_incapable": sorted(TOOL_INCAPABLE),
+                "log": {
+                    "path": LOG_PATH,
+                    "max_bytes": LOG_MAX_BYTES,
+                    "backups": LOG_BACKUPS,
+                },
+                "state_path": STATE_PATH,
+                "paused": paused,
+                "stats": stats_snapshot(),
+                "routes": ROUTES,
+            })
+            return
+        self.router_error(404, f"Ruta desconocida: {self.path}")
+
+    # ---------------- POST ----------------
+
+    def do_POST(self):
+        begin_request()
+        try:
+            if _SHUTTING_DOWN.is_set():
+                self.close_connection = True
+                self.router_error(503, "Router apagandose; intenta de nuevo.",
+                                  extra_headers={"Connection": "close"})
+                return
+            self._handle_post()
+        finally:
+            end_request()
+
+    def _handle_post(self):
+        path = self.path.split("?")[0].rstrip("/")
+        if path not in ("/v1/chat/completions", "/chat/completions"):
+            self.router_error(404, f"Ruta desconocida: {self.path}")
+            return
+
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if length < 0:
+            self.close_connection = True
+            self.router_error(400, "Content-Length invalido.")
+            return
+        if length > MAX_PAYLOAD_BYTES:
+            self.close_connection = True
+            self.router_error(
+                413,
+                f"Payload demasiado grande: {length} bytes "
+                f"(maximo {MAX_PAYLOAD_BYTES}).",
+            )
+            return
+        if not length:
+            self.close_connection = True
+            self.router_error(411, "Falta Content-Length o el cuerpo esta vacio.")
+            return
+        raw = self.rfile.read(length)
+        try:
+            payload = json.loads(raw or b"{}")
+        except Exception as exc:
+            self.router_error(400, f"JSON invalido: {exc}")
+            return
+
+        messages = payload.get("messages") or []
+        category, source = classify(messages)
+        self.router_source = source
+        want_stream = bool(payload.get("stream"))
+        has_tools = bool(payload.get("tools"))
+
+        def collect():
+            found, waiting = [], []
+            for model, route_cat in candidate_models(category, has_tools):
+                left = paused_remaining(model)
+                if left:
+                    waiting.append({"model": model, "retry_in": left})
+                else:
+                    found.append((model, route_cat))
+            return found, waiting
+
+        candidates, skipped = collect()
+        log(f"POST /v1/chat/completions cat={category} fuente={source} "
+            f"stream={want_stream} tools={has_tools} "
+            f"candidatos={len(candidates)}")
+
+        if not candidates:
+            # Todos en pausa: esperar al que menos le falta y probarlo igual,
+            # en vez de devolver 503 al instante.
+            paused = [(m, c, paused_remaining(m))
+                      for m, c in candidate_models(category, has_tools)]
+            paused = [p for p in paused if p[2] > 0]
+            if paused:
+                model, route_cat, wait = min(paused, key=lambda p: p[2])
+                wait = max(0, min(wait, MAX_PAUSE_WAIT))
+                log(f"Todos en pausa; espero {wait}s y pruebo {model} igual")
+                if wait:
+                    time.sleep(wait)
+                candidates, skipped = collect()
+                if not candidates:
+                    candidates = [(model, route_cat)]
+            else:
+                self.router_error(
+                    503,
+                    "No hay modelos disponibles para esta categoria "
+                    "(pausados o sin soporte de tools).",
+                    category=category,
+                    paused=skipped,
+                )
+                return
+
+        errors = []
+        for model, route_cat in candidates:
+            started = time.time()
+            kind = split_model(model)[2]
+            sem = _PROVIDER_SEMS.get(kind)
+            acquired = (sem.acquire(timeout=PROVIDER_ACQUIRE_TIMEOUT)
+                        if sem else True)
+            if not acquired:
+                log(f"CONCURRENCIA {kind}: {model} omitido")
+                errors.append({"model": model,
+                               "error": "limite de concurrencia del proveedor"})
+                continue
+            try:
+                try:
+                    resp = upstream_call(model, payload)
+                except urllib.error.HTTPError as exc:
+                    detail = ""
+                    try:
+                        detail = exc.read()[:800].decode("utf-8", "replace")
+                    except Exception:
+                        pass
+                    low = detail.lower()
+                    if has_tools and exc.code in (400, 404, 422) \
+                            and ("tool" in low or "function" in low):
+                        mark_tool_incapable(model, detail)
+                    wait = pause_seconds_for(exc.code, exc.headers, detail)
+                    if wait > 0:
+                        set_pause(model, f"HTTP {exc.code}: {detail[:160]}", wait)
+                    else:
+                        log(f"SIN PAUSA {model}: HTTP {exc.code} (posible payload)")
+                    record_stat(model, False, time.time() - started,
+                                f"HTTP {exc.code}")
+                    errors.append({"model": model, "status": exc.code,
+                                   "detail": detail[:300]})
+                    continue
+                except Exception as exc:  # socket, timeout, etc.
+                    set_pause(model, f"{type(exc).__name__}: {exc}")
+                    record_stat(model, False, time.time() - started,
+                                f"{type(exc).__name__}: {exc}")
+                    errors.append({"model": model,
+                                   "error": f"{type(exc).__name__}: {exc}"})
+                    continue
+
+                if want_stream:
+                    handled = self._stream(resp, model, category, started)
+                else:
+                    handled = self._buffered(resp, model, category, started,
+                                             payload)
+
+                if handled:
+                    record_stat(model, True, time.time() - started)
+                    log(f"OK {model} ({time.time() - started:.1f}s)")
+                    return
+
+                # El upstream devolvio un error dentro de la respuesta
+                set_pause(model, "error en el cuerpo de la respuesta")
+                record_stat(model, False, time.time() - started,
+                            "error en el cuerpo")
+                errors.append({"model": model, "error": "error en el cuerpo"})
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+            finally:
+                if sem and acquired:
+                    sem.release()
+
+        self.router_error(
+            502,
+            "Ningun modelo de la categoria respondio correctamente.",
+            category=category,
+            classified_by=source,
+            attempts=errors,
+            paused=skipped,
+        )
+
+    # ---------------- modos de respuesta ----------------
+
+    def _buffered(self, resp, model, category, started, payload=None):
+        """Reenvia una respuesta JSON completa. True si fue valida."""
+        try:
+            data = resp.read()
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+        err = looks_like_error(data)
+        if err:
+            log(f"FALLO {model}: {err[:200]}")
+            return False
+        if not data:
+            return False
+        # Modelos de razonamiento: si gastaron todo el presupuesto pensando,
+        # el contenido llega vacio con finish_reason=length. Reintentar una
+        # vez con mas max_tokens en el mismo modelo.
+        if payload and empty_length_response(data):
+            key = ("max_completion_tokens" if "max_completion_tokens" in payload
+                   else "max_tokens")
+            current = payload.get(key) or 512
+            try:
+                current = int(current)
+            except (TypeError, ValueError):
+                current = 512
+            new_limit = min(8192, max(1024, current * 2))
+            retry = dict(payload)
+            retry[key] = new_limit
+            log(f"REINTENTO {model}: contenido vacio (length), "
+                f"{key} {current}->{new_limit}")
+            try:
+                resp2 = upstream_call(model, retry)
+                try:
+                    data2 = resp2.read()
+                finally:
+                    resp2.close()
+            except Exception as exc:
+                log(f"REINTENTO {model} fallo: {type(exc).__name__}: {exc}")
+                return False
+            if looks_like_error(data2) or not data2:
+                return False
+            data = data2
+        self.send_raw(200, data, extra_headers={
+            "X-Router-Model": model,
+            "X-Router-Category": category,
+            "X-Router-Classified-By": getattr(self, "router_source", ""),
+        })
+        return True
+
+    def _stream(self, resp, model, category, started):
+        """Reenvia SSE. True si la respuesta fue valida."""
+        # Leemos hasta la primera linea (o EOF) para detectar errores JSON
+        # antes de comprometer las cabeceras SSE.
+        probe = b""
+        try:
+            while b"\n" not in probe and len(probe) < 65536:
+                chunk = resp.read(1)
+                if not chunk:
+                    break
+                probe += chunk
+        except Exception as exc:
+            log(f"FALLO stream {model}: {exc}")
+            return False
+
+        err = looks_like_error(probe)
+        if err and b"\n" not in probe.strip():
+            # Un JSON de error completo (sin lineas SSE)
+            rest = b""
+            try:
+                rest = resp.read()
+            except Exception:
+                pass
+            err = looks_like_error(probe + rest) or err
+            log(f"FALLO stream {model}: {err[:200]}")
+            return False
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "keep-alive")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("X-Router-Model", model)
+        self.send_header("X-Router-Category", category)
+        self.send_header("X-Router-Classified-By",
+                         getattr(self, "router_source", ""))
+        self.end_headers()
+
+        def write_chunk(data):
+            self.wfile.write(f"{len(data):X}\r\n".encode("ascii"))
+            self.wfile.write(data)
+            self.wfile.write(b"\r\n")
+            self.wfile.flush()
+
+        try:
+            if probe:
+                write_chunk(probe)
+            while True:
+                chunk = resp.read(8192)
+                if not chunk:
+                    break
+                write_chunk(chunk)
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            log(f"Cliente desconectado durante stream {model}")
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+        return True
+
+
+def main():
+    load_state()
+    server = ThreadingHTTPServer((HOST, PORT), RouterHandler)
+    server.daemon_threads = True
+    log(f"Router escuchando en http://{HOST}:{PORT}")
+    log(f"  gemini    -> {GEMINI_BASE} "
+        f"({'key ' + GEMINI_KEY_SOURCE if not GEMINI_KEY.endswith('AQUI') else 'key PENDIENTE'})")
+    log(f"  openrouter-> {OPENROUTER_BASE} "
+        f"({'key ' + OPENROUTER_KEY_SOURCE if not OPENROUTER_KEY.endswith('AQUI') else 'key PENDIENTE'})")
+    log(f"  nvidia    -> {NVIDIA_BASE} "
+        f"({'key ' + NVIDIA_KEY_SOURCE if not NVIDIA_KEY.endswith('AQUI') else 'key PENDIENTE'})")
+    log(f"  pollinations -> {POLLINATIONS_BASE} (keyless)")
+    log(f"  clasificador -> {' -> '.join(CLASSIFIER_MODELS)} "
+        f"(timeout {CLASSIFIER_TIMEOUT}s, respaldo: reglas)")
+    log(f"  cooldown  -> {COOLDOWN}s (max {MAX_COOLDOWN}s)")
+    log(f"  timeout modelos -> {REQUEST_TIMEOUT}s")
+    log(f"  concurrencia -> {PROVIDER_CONCURRENCY}")
+    log(f"  log -> {LOG_PATH} (rota a {LOG_MAX_BYTES} bytes, "
+        f"{LOG_BACKUPS} backups)")
+    log(f"  estado -> {STATE_PATH}")
+    log(f"  payload max -> {MAX_PAYLOAD_BYTES} bytes | "
+        f"apagado ordenado -> {SHUTDOWN_GRACE}s")
+
+    def request_shutdown(signum, _frame):
+        if _SHUTTING_DOWN.is_set():
+            return
+        _SHUTTING_DOWN.set()
+        log(f"Senal {signum}: dejo de aceptar peticiones "
+            f"({active_requests()} en curso)")
+        # shutdown() espera a que serve_forever salga; va en otro hilo.
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, request_shutdown)
+    signal.signal(signal.SIGINT, request_shutdown)
+
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+        deadline = time.time() + SHUTDOWN_GRACE
+        with _ACTIVE_COND:
+            while _ACTIVE_COUNT > 0 and time.time() < deadline:
+                _ACTIVE_COND.wait(min(1.0, max(0.0, deadline - time.time())))
+            pending = _ACTIVE_COUNT
+        save_state()
+        log(f"Router detenido (peticiones sin terminar: {pending})")
+
+
+if __name__ == "__main__":
+    main()

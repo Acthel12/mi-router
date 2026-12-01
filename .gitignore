@@ -1,0 +1,19 @@
+# Runtime y datos locales (nunca al repo)
+router.log
+router.log.*
+router-state.json
+*.log
+*.bak
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Entorno y secretos
+.env
+.env.*
+*.pem
+*.key
+secrets.*
