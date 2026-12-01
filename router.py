@@ -234,6 +234,9 @@ ROUTES = {
     ],
 }
 
+# Modelos que pueden ver imagenes.
+VISION_MODELS = set(ROUTES["vision"])
+
 # Cadena de respaldo si todos los modelos de la categoria elegida fallan.
 # Para vision solo se reutilizan modelos multimodales de Google.
 FALLBACK_ORDER = {
@@ -298,7 +301,16 @@ def _forced_chain(models, category, has_tools):
     return [(model, category) for model in models if model not in incapable]
 
 
-def resolve_requested(requested, has_tools=False):
+def _with_vision(chain, has_tools):
+    """Prefiere los visuales de la cadena y completa con la ruta de vision."""
+    visual = [(m, c) for m, c in chain if m in VISION_MODELS]
+    seen = {m for m, _ in visual}
+    visual += [(m, c) for m, c in candidate_models("vision", has_tools)
+               if m not in seen]
+    return visual
+
+
+def resolve_requested(requested, has_tools=False, vision_needed=False):
     """Interpreta el campo "model" de la peticion.
 
     Devuelve None para "auto" (clasificar), ("categoria", cat, cadena) si el
@@ -313,15 +325,26 @@ def resolve_requested(requested, has_tools=False):
     low = req.lower()
     if low in ("", "auto"):
         return None
+    kind = "categoria"
     if low in FORCED_CHAINS:
         category, models = FORCED_CHAINS[low]
-        return "categoria", category, _forced_chain(models, category, has_tools)
-    if low in CATEGORIES:
-        return "categoria", low, candidate_models(low, has_tools)
-    for category, models in ROUTES.items():
-        if req in models:
-            return "modelo", category, _forced_chain([req], category, has_tools)
-    return "desconocido"
+        chain = _forced_chain(models, category, has_tools)
+    elif low in CATEGORIES:
+        category = low
+        chain = candidate_models(low, has_tools)
+    else:
+        kind = "modelo"
+        for cat, models in ROUTES.items():
+            if req in models:
+                category = cat
+                chain = _forced_chain([req], cat, has_tools)
+                break
+        else:
+            return "desconocido"
+    if vision_needed:
+        category = "vision"
+        chain = _with_vision(chain, has_tools)
+    return kind, category, chain
 
 
 # --------------------------------------------------------------------------
@@ -609,13 +632,49 @@ def extract_user_text(messages):
     return text if text.strip() else extract_text(messages)
 
 
+def message_has_image(msg):
+    content = (msg or {}).get("content")
+    if isinstance(content, list):
+        for part in content:
+            if isinstance(part, dict) and part.get("type") in ("image_url", "image"):
+                return True
+    return False
+
+
 def has_image(messages):
-    for msg in messages or []:
-        content = msg.get("content")
-        if isinstance(content, list):
-            for part in content:
-                if isinstance(part, dict) and part.get("type") in ("image_url", "image"):
-                    return True
+    return any(message_has_image(msg) for msg in messages or [])
+
+
+def latest_user_message(messages):
+    for msg in reversed(messages or []):
+        if msg.get("role") == "user":
+            return msg
+    return None
+
+
+# Palabras que indican que se pregunta por una imagen ya enviada.
+IMAGE_WORDS_RE = re.compile("|".join((
+    r"\bim[áa]genes?\b", r"\bfotos?\b", r"\bcapturas?\b",
+    r"\bpantalla\b", r"\bscreenshots?\b", r"\badjunt[oa]\b",
+    r"\bmira\b", r"\bobserva\b", r"\bqué ves\b", r"\bque ves\b",
+    r"\bse ve(?:n)?\b", r"\bcolou?r(?:es)?\b",
+)), re.IGNORECASE)
+
+
+def needs_vision(messages):
+    """Vision si la ultima entrada trae imagen o se pregunta por una anterior.
+
+    Mirar solo la ultima entrada evita que una sesion quede atrapada en vision
+    para siempre despues de la primera imagen.
+    """
+    messages = messages or []
+    if not messages:
+        return False
+    if message_has_image(messages[-1]):
+        return True
+    last_user = latest_user_message(messages)
+    if last_user and has_image(messages):
+        return bool(IMAGE_WORDS_RE.search(extract_text([last_user])))
     return False
 
 
@@ -634,7 +693,7 @@ CODIGO_RE = re.compile("|".join((
 
 def classify_rules(messages):
     """Clasificacion determinista. None cuando el caso es ambiguo."""
-    if has_image(messages):
+    if needs_vision(messages):
         return "vision"
     text = extract_user_text(messages)
     lowered = text.lower()
@@ -753,7 +812,7 @@ def classify_with_llm(text):
 
 def classify(messages):
     """Devuelve (categoria, fuente). LLM primero; keywords como respaldo."""
-    if has_image(messages):
+    if needs_vision(messages):
         return "vision", "regla"
     text = extract_user_text(messages)
     if not text.strip():
@@ -995,15 +1054,19 @@ class RouterHandler(BaseHTTPRequestHandler):
         messages = payload.get("messages") or []
         want_stream = bool(payload.get("stream"))
         has_tools = bool(payload.get("tools"))
+        vision_needed = needs_vision(messages)
 
         requested = payload.get("model")
-        resolved = resolve_requested(requested, has_tools)
+        resolved = resolve_requested(requested, has_tools, vision_needed)
         if resolved == "desconocido":
             log(f"MODELO desconocido {requested!r}; clasifico normal")
             resolved = None
         if resolved:
             _, category, chain = resolved
             source = "forzado"
+            if vision_needed:
+                log(f"FORZADO {requested!r} + imagen -> vision "
+                    f"({chain[0][0] if chain else 'sin candidatos'})")
         else:
             category, source = classify(messages)
             chain = candidate_models(category, has_tools)
@@ -1021,7 +1084,7 @@ class RouterHandler(BaseHTTPRequestHandler):
 
         candidates, skipped = collect()
         log(f"POST /v1/chat/completions cat={category} fuente={source} "
-            f"stream={want_stream} tools={has_tools} "
+            f"stream={want_stream} tools={has_tools} vision={int(vision_needed)} "
             f"pedido={requested!r} candidatos={len(candidates)}")
 
         if not candidates:

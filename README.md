@@ -51,6 +51,17 @@ El campo `"model"` acepta alias además de `auto`:
 
 También acepta un ID exacto de las rutas, p. ej. `nvidia/moonshotai/kimi-k3.1-pro`.
 
+### Imágenes
+
+Se mira la última entrada, no todo el historial:
+
+- Un mensaje con imagen va a `vision`.
+- Un turno de solo texto tras una imagen vuelve a clasificarse normal.
+- Si ese texto pregunta por la imagen anterior (`imagen`, `foto`, `captura`,
+  `pantalla`, "qué ves"…), se queda en `vision`.
+- Un modelo forzado que no ve imágenes (`kimi`, `nemotron`) usa los visuales de
+  su cadena; si no tiene, la ruta de `vision`.
+
 ## Configuración por entorno
 
 - `ROUTER_PORT` (4000), `ROUTER_HOST` (127.0.0.1)
