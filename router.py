@@ -230,6 +230,7 @@ ROUTES = {
         "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",   # verificado OK (~100 tok/s)
         "openrouter/baidu/ernie-5.5-flash-preview:free",
         "openrouter/google/gemma-4-31b-it:free",
+        "nvidia/z-ai/glm-5.3-flash",                      # 1M contexto, respaldo
         "pollinations/openai-fast",                       # keyless, sin credencial
     ],
 }
@@ -263,6 +264,11 @@ FORCED_CHAINS = {
         "google/gemini-3.8-flash",
     )),
     "gemini": ("general", (
+        "google/gemini-3.8-flash",
+        "google/gemini-3.5-flash-lite",
+    )),
+    "glm": ("general", (
+        "nvidia/z-ai/glm-5.3-flash",                      # 1M contexto, ~0.8 tok/s
         "google/gemini-3.8-flash",
         "google/gemini-3.5-flash-lite",
     )),

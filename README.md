@@ -47,6 +47,7 @@ El campo `"model"` acepta alias además de `auto`:
 | `kimi` | Kimi K3.1 Pro; si falla, Nemotron Ultra → Gemini 3.8 |
 | `nemotron` | Nemotron Ultra → Lightning → Gemini 3.8 |
 | `gemini` | Gemini 3.8 → 3.5 Lite |
+| `glm` | GLM 5.3 Flash (1M de contexto, lento) → Gemini 3.8 → 3.5 Lite |
 | `codigo`, `compleja`, `rapida`, `general`, `vision` | Esa categoría con su cadena normal |
 
 También acepta un ID exacto de las rutas, p. ej. `nvidia/moonshotai/kimi-k3.1-pro`.
