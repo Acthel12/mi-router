@@ -134,9 +134,10 @@ STATE_PATH = os.environ.get(
 # Si todos los modelos estan en pausa, esperar como maximo esto y probar uno.
 MAX_PAUSE_WAIT = int(os.environ.get("ROUTER_MAX_PAUSE_WAIT", "10"))
 
-# Tamano maximo del cuerpo de una peticion (10 MB por defecto).
+# Tamano maximo del cuerpo de una peticion (50 MB por defecto). Las capturas
+# de Figma en base64 y el historial completo superan los 10 MB con facilidad.
 MAX_PAYLOAD_BYTES = int(os.environ.get("ROUTER_MAX_PAYLOAD_BYTES",
-                                       str(10 * 1024 * 1024)))
+                                       str(50 * 1024 * 1024)))
 
 # Segundos que se esperan a las peticiones en curso al apagar (SIGTERM).
 SHUTDOWN_GRACE = int(os.environ.get("ROUTER_SHUTDOWN_GRACE", "30"))

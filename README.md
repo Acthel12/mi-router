@@ -67,7 +67,7 @@ Se mira la última entrada, no todo el historial:
 
 - `ROUTER_PORT` (4000), `ROUTER_HOST` (127.0.0.1)
 - `ROUTER_LOG`, `ROUTER_STATE` (por defecto junto al script)
-- `ROUTER_MAX_PAYLOAD_BYTES` (10 MB)
+- `ROUTER_MAX_PAYLOAD_BYTES` (50 MB)
 - `ROUTER_SHUTDOWN_GRACE` (30 s)
 - `ROUTER_CLASSIFIER_MODEL`, `ROUTER_CLASSIFIER_FALLBACK`
 - `ROUTER_CONCURRENCY_GOOGLE|NVIDIA|OPENROUTER|POLLINATIONS`
@@ -95,7 +95,7 @@ contenido vacío:
 - `messages` debe ser una lista de objetos; otra forma responde `400`.
 - `max_tokens` / `max_completion_tokens` deben ser enteros o `-1`; otro valor
   responde `400`.
-- `Content-Length` inválido responde `400`, cuerpo vacío `411`, más de 10 MB
+- `Content-Length` inválido responde `400`, cuerpo vacío `411`, más de 50 MB
   `413` y JSON roto `400`.
 - Un error no controlado responde `500` en JSON en vez de cortar la conexión.
 - Si el clasificador responde algo que no es una categoría, no se pausa el
