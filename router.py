@@ -195,45 +195,53 @@ COMPLEJA_RE = re.compile("|".join((
 )))
 
 # IDs verificados contra cada API. Orden = mejor a peor segun Artificial
-# Analysis Intelligence Index v5.0.2 (nov 2026): Kimi K3.1 Pro #1 open (47),
-# Tencent Hy4 (35), DeepSeek V4.1 Flash (32).
+# Analysis Intelligence Index v5.0.2 (nov 2026). Indice entre parentesis:
+# Kimi 47, Gemini 3.8 31, Ernie 5.5 31, GLM 5.3 Flash 28,
+# Nemotron Super VL 14, Nemotron Ultra 12, Gemini 3.5 Lite 12,
+# Lightning 6, Gemma 4 4. Bolt, Nano Omni y openai-fast no estan puntuados.
+# GLM tarda ~100 s y Gemma ~27 s en el primer token: van al final de general
+# pese a su indice, para no bloquear la cadena. Kimi se midio en ~5 s.
 ROUTES = {
     "vision": [
-        "google/gemini-3.8-flash",                        # multimodal nativo
-        "google/gemini-3.5-flash-lite",
-        "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b",  # VL 120B (doble prefijo)
+        "google/gemini-3.8-flash",                        # 31, multimodal
+        "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b",  # 14, vision
+        "google/gemini-3.5-flash-lite",                   # 12, multimodal
         "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
         "openrouter/nvidia/nemotron-3.5-super-vl:free",
     ],
     "codigo": [
-        "nvidia/nvidia/nemotron-3-ultra-550b-a55b",       # 550B, ~3s real
-        "google/gemini-3.8-flash",
-        "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
-        "nvidia/moonshotai/kimi-k3.1-pro",                # #1 calidad, pero ~1.5 tok/s
+        "nvidia/moonshotai/kimi-k3.1-pro",                # 47, ~5 s medido
+        "google/gemini-3.8-flash",                        # 31
+        "openrouter/baidu/ernie-5.5-flash-preview:free",  # 31
+        "nvidia/nvidia/nemotron-3-ultra-550b-a55b",       # 12
+        "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",   # 6
         "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
     ],
     "compleja": [
-        "nvidia/nvidia/nemotron-3-ultra-550b-a55b",
-        "google/gemini-3.8-flash",
-        "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
-        "nvidia/moonshotai/kimi-k3.1-pro",                # #1 calidad, pero ~1.5 tok/s
+        "nvidia/moonshotai/kimi-k3.1-pro",                # 47
+        "google/gemini-3.8-flash",                        # 31
+        "openrouter/baidu/ernie-5.5-flash-preview:free",  # 31
+        "nvidia/nvidia/nemotron-3-ultra-550b-a55b",       # 12
+        "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",   # 6
         "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
-        "openrouter/baidu/ernie-5.5-flash-preview:free",
     ],
     "rapida": [
-        "google/gemini-3.5-flash-lite",
-        "nvidia/nvidia/nemotron-3.5-bolt-e4b",            # latencia ultrabaja
-        "openrouter/google/gemma-4-26b-a4b-it:free",
-        "pollinations/openai-fast",                       # keyless, sin credencial
+        "google/gemini-3.5-flash-lite",                   # 12, ~1.2 s
+        "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",   # 6
+        "nvidia/nvidia/nemotron-3.5-bolt-e4b",            # 4B, latencia minima
+        "openrouter/google/gemma-4-26b-a4b-it:free",      # 4
+        "pollinations/openai-fast",                       # keyless
     ],
     "general": [
-        "google/gemini-3.5-flash-lite",
-        "google/gemini-3.8-flash",
-        "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",   # verificado OK (~100 tok/s)
-        "openrouter/baidu/ernie-5.5-flash-preview:free",
-        "openrouter/google/gemma-4-31b-it:free",
-        "nvidia/z-ai/glm-5.3-flash",                      # 1M contexto, respaldo
-        "pollinations/openai-fast",                       # keyless, sin credencial
+        "nvidia/moonshotai/kimi-k3.1-pro",                # 47
+        "google/gemini-3.8-flash",                        # 31
+        "openrouter/baidu/ernie-5.5-flash-preview:free",  # 31
+        "nvidia/nvidia/nemotron-3-ultra-550b-a55b",       # 12
+        "google/gemini-3.5-flash-lite",                   # 12
+        "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",   # 6
+        "nvidia/z-ai/glm-5.3-flash",                      # 28, pero ~100 s
+        "openrouter/google/gemma-4-31b-it:free",          # 4, ~27 s
+        "pollinations/openai-fast",                       # keyless
     ],
 }
 
@@ -371,9 +379,10 @@ REASONING_MIN_TOKENS = int(
 # clasificador. La cadena solo avanza si el preferido falla o esta en pausa.
 FORCED_CHAINS = {
     "kimi": ("codigo", (
-        "nvidia/moonshotai/kimi-k3.1-pro",                # #1 calidad, ~1.5 tok/s
-        "nvidia/nvidia/nemotron-3-ultra-550b-a55b",
-        "google/gemini-3.8-flash",
+        "nvidia/moonshotai/kimi-k3.1-pro",                # 47, ~5 s medido
+        "google/gemini-3.8-flash",                        # 31
+        "openrouter/baidu/ernie-5.5-flash-preview:free",  # 31
+        "nvidia/nvidia/nemotron-3-ultra-550b-a55b",       # 12
     )),
     "nemotron": ("codigo", (
         "nvidia/nvidia/nemotron-3-ultra-550b-a55b",
@@ -385,7 +394,7 @@ FORCED_CHAINS = {
         "google/gemini-3.5-flash-lite",
     )),
     "glm": ("general", (
-        "nvidia/z-ai/glm-5.3-flash",                      # 1M contexto, ~0.8 tok/s
+        "nvidia/z-ai/glm-5.3-flash",                      # 1M contexto, lento
         "google/gemini-3.8-flash",
         "google/gemini-3.5-flash-lite",
     )),

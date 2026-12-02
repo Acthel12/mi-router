@@ -44,13 +44,22 @@ El campo `"model"` acepta alias además de `auto`:
 | `model` | Efecto |
 |---|---|
 | `auto` | Clasifica y elige (normal) |
-| `kimi` | Kimi K3.1 Pro; si falla, Nemotron Ultra → Gemini 3.8 |
+| `kimi` | Kimi K3.1 Pro; si falla, Gemini 3.8 → Ernie 5.5 → Nemotron Ultra |
 | `nemotron` | Nemotron Ultra → Lightning → Gemini 3.8 |
 | `gemini` | Gemini 3.8 → 3.5 Lite |
 | `glm` | GLM 5.3 Flash (1M de contexto, lento) → Gemini 3.8 → 3.5 Lite |
 | `codigo`, `compleja`, `rapida`, `general`, `vision` | Esa categoría con su cadena normal |
 
 También acepta un ID exacto de las rutas, p. ej. `nvidia/moonshotai/kimi-k3.1-pro`.
+
+### Orden por capacidad
+
+El orden base de las cadenas es el Artificial Analysis Intelligence Index
+(nov 2026): Kimi 47, Gemini 3.8 y Ernie 5.5 31, GLM 5.3 Flash 28,
+Nemotron Super VL 14, Nemotron Ultra y Gemini 3.5 Lite 12, Lightning 6,
+Gemma 4 4. Kimi va primero en `codigo`, `compleja` y `general`. `rapida`
+prioriza latencia. En `general`, GLM (~100 s al primer token) y Gemma
+(~27 s) quedan al final para no bloquear la cadena.
 
 ### Imágenes
 
