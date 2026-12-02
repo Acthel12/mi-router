@@ -99,6 +99,27 @@
                overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .test-text.err { color: var(--bad); }
   section > h2 .right { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+  .test-link { cursor: pointer; }
+  .test-link:hover { text-decoration: underline; }
+  #modal {
+    position: fixed; inset: 0; background: rgba(4,7,12,.72); z-index: 50;
+    display: flex; align-items: center; justify-content: center; padding: 24px;
+  }
+  #modal.hidden { display: none; }
+  .modal-box {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    width: 680px; max-width: 100%; max-height: 84vh; display: flex; flex-direction: column;
+  }
+  .modal-head { display: flex; align-items: center; gap: 10px; padding: 14px 16px;
+                border-bottom: 1px solid var(--border); }
+  .modal-head .model-name { font-size: 13px; }
+  .modal-meta { padding: 10px 16px 0; color: var(--muted); font-size: 12px; font-family: var(--mono); }
+  #modal-body {
+    margin: 12px 16px; padding: 12px; background: var(--bg); border-radius: 8px;
+    font-family: var(--mono); font-size: 12px; white-space: pre-wrap; word-break: break-word;
+    overflow: auto; flex: 1; min-height: 60px;
+  }
+  .modal-foot { display: flex; gap: 8px; justify-content: flex-end; padding: 0 16px 14px; }
 
   .chain { margin-bottom: 14px; }
   .chain .cat { font-family: var(--mono); color: var(--accent); font-size: 12px; margin-bottom: 6px; }
@@ -187,6 +208,22 @@
   </div>
 </div>
 
+<div id="modal" class="hidden">
+  <div class="modal-box">
+    <div class="modal-head">
+      <span class="model-name" id="modal-title"></span>
+      <span class="spacer"></span>
+      <button id="modal-close">✕</button>
+    </div>
+    <div class="modal-meta" id="modal-meta"></div>
+    <pre id="modal-body"></pre>
+    <div class="modal-foot">
+      <button id="modal-copy">copiar</button>
+      <button id="modal-ok">cerrar</button>
+    </div>
+  </div>
+</div>
+
 <script>
 const $ = (id) => document.getElementById(id);
 const short = (m) => m.replace(/^(google|nvidia|openrouter|pollinations)\//, "");
@@ -198,15 +235,27 @@ let lastPaused = {}, lastHealth = null;
 const testState = {};           // id -> {status:'run'|'ok'|'err', secs, text, http}
 let modelIds = [], testingAll = false, cancelAll = false;
 
-function testLabel(ts) {
+function testLabel(ts, id) {
   if (ts.status === "run") return '<span style="color:var(--muted)">⏳</span>';
-  if (ts.status === "ok") {
-    return `<span style="color:var(--ok)">✓ ${ts.secs.toFixed(1)}s</span>
-            <div class="test-text" title="${(ts.text||"").replace(/"/g,"&quot;")}">${ts.text}</div>`;
-  }
-  return `<span style="color:var(--bad)">✗ ${ts.http || ""}</span>
-          <div class="test-text err" title="${(ts.text||"").replace(/"/g,"&quot;")}">${ts.text}</div>`;
+  const inner = ts.status === "ok"
+    ? `<span style="color:var(--ok)">✓ ${ts.secs.toFixed(1)}s</span>
+       <div class="test-text">${ts.text}</div>`
+    : `<span style="color:var(--bad)">✗ ${ts.http || ""}</span>
+       <div class="test-text err">${ts.text}</div>`;
+  return `<span class="test-link" onclick="showTest('${id}')" title="Ver detalle completo">${inner}</span>`;
 }
+
+function showTest(id) {
+  const ts = testState[id];
+  if (!ts || ts.status === "run") return;
+  $("modal-title").textContent = id;
+  $("modal-meta").textContent =
+    `${ts.status === "ok" ? "✓ respuesta correcta" : "✗ error"} · HTTP ${ts.http || "—"} · ${ts.secs.toFixed(1)}s`
+    + (ts.via ? ` · respondió: ${ts.via}` : "");
+  $("modal-body").textContent = ts.full || ts.text || "(vacío)";
+  $("modal").classList.remove("hidden");
+}
+function hideTest() { $("modal").classList.add("hidden"); }
 
 async function testModel(id) {
   testState[id] = {status: "run"};
@@ -223,18 +272,25 @@ async function testModel(id) {
     });
     const secs = (performance.now() - t0) / 1000;
     const data = await r.json().catch(() => ({}));
+    const via = r.headers.get("X-Router-Model");
     if (r.ok) {
       const txt = ((data.choices || [{}])[0].message || {}).content || "";
-      testState[id] = {status: "ok", secs, http: r.status,
-                       text: txt.trim().slice(0, 60) || "(sin texto)"};
+      testState[id] = {status: "ok", secs, http: r.status, via,
+                       text: txt.trim().slice(0, 60) || "(sin texto)",
+                       full: txt.trim() || "(sin texto)"};
     } else {
       const err = data.error || {};
-      testState[id] = {status: "err", secs, http: r.status,
-                       text: String(err.message || err.type || "error").slice(0, 90)};
+      testState[id] = {status: "err", secs, http: r.status, via,
+                       text: String(err.message || err.type || "error").slice(0, 90),
+                       full: Object.keys(data).length ? JSON.stringify(data, null, 2)
+                                                      : `HTTP ${r.status} sin cuerpo`};
     }
   } catch (e) {
     testState[id] = {status: "err", secs: (performance.now() - t0) / 1000,
-                     text: e.name === "AbortError" ? "timeout 120s" : String(e).slice(0, 60)};
+                     text: e.name === "AbortError" ? "timeout 120s" : String(e).slice(0, 60),
+                     full: e.name === "AbortError"
+                       ? "La petición superó los 120 s y se canceló en el navegador."
+                       : String(e)};
   } finally {
     clearTimeout(killer);
     paintTests();
@@ -246,7 +302,7 @@ function paintTests() {
   document.querySelectorAll("[data-test]").forEach(el => {
     const id = el.getAttribute("data-test");
     const ts = testState[id];
-    el.innerHTML = (ts ? testLabel(ts) : "") +
+    el.innerHTML = (ts ? testLabel(ts, id) : "") +
       ` <button class="mini" onclick="testModel('${id}')" title="Probar este modelo">▶</button>`;
   });
 }
@@ -295,7 +351,7 @@ function row(model, stat, pausedSecs, incapable) {
     <td class="num">${avg == null ? "—" : avg.toFixed(1) + "s"}</td>
     <td class="num" style="color:var(--muted)">${stat.last_ok || "—"}</td>
     <td>${state}</td>
-    <td><span data-test="${model.id}">${testState[model.id] ? testLabel(testState[model.id]) : ""}
+    <td><span data-test="${model.id}">${testState[model.id] ? testLabel(testState[model.id], model.id) : ""}
       <button class="mini" onclick="testModel('${model.id}')" title="Probar este modelo">▶</button></span></td>
   </tr>`;
 }
@@ -427,6 +483,23 @@ setInterval(() => {
 
 $("refresh").onclick = refresh;
 $("test-all").onclick = testAll;
+$("modal-close").onclick = hideTest;
+$("modal-ok").onclick = hideTest;
+$("modal").onclick = (e) => { if (e.target.id === "modal") hideTest(); };
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") hideTest(); });
+$("modal-copy").onclick = async () => {
+  const txt = $("modal-body").textContent;
+  try {
+    await navigator.clipboard.writeText(txt);
+    $("modal-copy").textContent = "copiado ✓";
+  } catch {
+    const sel = getSelection(), range = document.createRange();
+    range.selectNodeContents($("modal-body"));
+    sel.removeAllRanges(); sel.addRange(range);
+    $("modal-copy").textContent = "seleccionado";
+  }
+  setTimeout(() => { $("modal-copy").textContent = "copiar"; }, 1500);
+};
 $("toggle").onclick = () => {
   auto = !auto;
   $("toggle").classList.toggle("active", auto);

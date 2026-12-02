@@ -186,6 +186,10 @@ Muestra:
   machacar los free tiers), con timeout de 120 s por modelo y botón de
   cancelar. **Gasta cuota real.** Los resultados se conservan entre
   refrescos hasta que vuelves a probar.
+  **Clic en un resultado** abre el detalle completo: estado, HTTP, latencia,
+  qué modelo respondió (`X-Router-Model`), el texto entero o el JSON del
+  error (con el detalle del upstream y los intentos), y botón para copiarlo.
+  Se cierra con `Esc`, `✕` o clic fuera.
 
 Los contadores son los del proceso actual (`/health` → `stats`); se reinician
 si borras `router-state.json`.
