@@ -1341,7 +1341,7 @@ class RouterHandler(BaseHTTPRequestHandler):
             self.wfile.write(b"\r\n")
             self.wfile.flush()
 
-        estado = {"texto": False, "fin": None, "fin_linea": None,
+        estado = {"visible": False, "fin": None, "fin_linea": None,
                   "cola": b""}
 
         def enviar(linea):
@@ -1363,19 +1363,23 @@ class RouterHandler(BaseHTTPRequestHandler):
                 except Exception:
                     enviar(linea)
                     continue
-                fin, texto = None, False
+                fin, visible = None, False
                 for eleccion in obj.get("choices") or []:
                     delta = eleccion.get("delta") or {}
-                    if delta.get("content"):
-                        texto = True
+                    if delta.get("content") or delta.get("tool_calls"):
+                        visible = True
                     if eleccion.get("finish_reason"):
                         fin = eleccion["finish_reason"]
-                if fin and not texto:
+                if fin:
+                    # El cierre se reenvia al final, pero SIEMPRE se reenvia:
+                    # sin finish_reason el cliente cree que el stream se corto
+                    # y reintenta en bucle (justo lo que pasa al pensar o usar
+                    # herramientas).
                     estado["fin"], estado["fin_linea"] = fin, linea
-                    continue
-                if texto:
-                    estado["texto"] = True
-                enviar(linea)
+                if visible:
+                    estado["visible"] = True
+                if not fin:
+                    enviar(linea)
 
         def bombear(stream):
             while True:
@@ -1394,7 +1398,7 @@ class RouterHandler(BaseHTTPRequestHandler):
                 intentos += 1
                 bombear(resp)
                 resp.close()
-                if (estado["texto"] or intentos > 1 or not payload
+                if (estado["visible"] or intentos > 1 or not payload
                         or estado["fin"] != "length"):
                     break
                 clave = token_key(payload)
@@ -1408,14 +1412,16 @@ class RouterHandler(BaseHTTPRequestHandler):
                     f"{clave} {actual}->{nuevo}")
                 payload = dict(payload)
                 payload[clave] = nuevo
+                cierre_previo = (estado["fin"], estado["fin_linea"])
                 estado["fin"], estado["fin_linea"] = None, None
                 try:
                     resp = upstream_call(model, payload)
                 except Exception as exc:
                     log(f"REINTENTO stream {model} fallo: "
                         f"{type(exc).__name__}: {exc}")
+                    estado["fin"], estado["fin_linea"] = cierre_previo
                     break
-            if estado["texto"] and estado["fin_linea"]:
+            if estado["fin_linea"]:
                 enviar(estado["fin_linea"])
             write_chunk(b"data: [DONE]\n\n")
             self.wfile.write(b"0\r\n\r\n")

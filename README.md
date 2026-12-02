@@ -84,6 +84,9 @@ contenido vacío:
 - En streaming, el cierre (`finish_reason` y `[DONE]`) se retiene y, si no
   llegó ni una letra visible y el corte fue por `length`, se reintenta una vez
   con el doble de presupuesto dentro del mismo stream.
+- El cierre se reenvía **siempre**, también cuando no hay texto y el modelo
+  usó `tool_calls`. Sin `finish_reason` el cliente cree que el stream se cortó
+  y reintenta en bucle.
 - En modo normal ya se reintentaba; ahora lo hace con el mismo criterio.
 - `max_tokens: -1` (ilimitado) no se toca.
 
