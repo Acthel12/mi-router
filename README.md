@@ -161,6 +161,29 @@ proveedor se exponen en `/health` (`provider_max_payload`) y por modelo en
 Las credenciales se leen en solo lectura desde
 `~/.local/share/opencode/opencode.db`; no se guardan aquí.
 
+## Panel web (dashboard)
+
+Abre **http://127.0.0.1:4000/** (o `/dashboard`). Es un `dashboard.html`
+autocontenido, sin dependencias, servido por el propio router. Se actualiza
+solo cada 5 s (botón para pasar a manual).
+
+Muestra:
+
+- **Resumen**: peticiones acumuladas, % de éxito, latencia media de las
+  respuestas OK, modelos pausados y req/min (calculado en tu navegador con
+  `localStorage`, no lo guarda el router).
+- **Modelos**: OK/fallos, barra de éxito, latencia media, hora del último OK,
+  último error, estado (listo / pausa con cuenta atrás en vivo), categorías,
+  visión y marca `sin tools`.
+- **Actividad local**: gráfico de req/min de los últimos 5 min.
+- **Pausas activas**: modelo y tiempo restante.
+- **Cadenas de respaldo**: orden de cada categoría con las pausas marcadas.
+- **Configuración**: clasificador, timeouts, cooldown, concurrencia, topes de
+  payload por proveedor, log y estado.
+
+Los contadores son los del proceso actual (`/health` → `stats`); se reinician
+si borras `router-state.json`.
+
 ## Reiniciar
 
 ```bash

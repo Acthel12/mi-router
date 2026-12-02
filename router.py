@@ -1160,6 +1160,24 @@ class RouterHandler(BaseHTTPRequestHandler):
         body["error"].update(extra)
         self.send_json(status, body, extra_headers=extra_headers)
 
+    def _serve_dashboard(self):
+        """Sirve el panel web (dashboard.html junto al script)."""
+        try:
+            with open(os.path.join(BASE_DIR, "dashboard.html"), "rb") as fh:
+                data = fh.read()
+        except OSError:
+            self.router_error(404, "dashboard.html no encontrado.")
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     # ---------------- GET ----------------
 
     def do_GET(self):
@@ -1176,6 +1194,9 @@ class RouterHandler(BaseHTTPRequestHandler):
 
     def _handle_get(self):
         path = self.path.split("?")[0].rstrip("/")
+        if path in ("", "/", "/dashboard", "/dashboard.html"):
+            self._serve_dashboard()
+            return
         if path in ("/v1/models", "/models"):
             self.send_json(200, {
                 "object": "list",
