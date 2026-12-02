@@ -94,6 +94,11 @@
   .err { color: var(--bad); font-size: 11px; font-family: var(--mono); display: block; max-width: 260px;
          overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .empty { color: var(--muted); padding: 14px 4px; font-size: 13px; }
+  button.mini { padding: 1px 7px; font-size: 11px; border-radius: 6px; }
+  .test-text { font-family: var(--mono); font-size: 11px; color: var(--muted); max-width: 150px;
+               overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .test-text.err { color: var(--bad); }
+  section > h2 .right { margin-left: auto; display: flex; gap: 8px; align-items: center; }
 
   .chain { margin-bottom: 14px; }
   .chain .cat { font-family: var(--mono); color: var(--accent); font-size: 12px; margin-bottom: 6px; }
@@ -135,13 +140,18 @@
 
   <div class="grid">
     <section>
-      <h2>Modelos <span class="count" id="models-count"></span></h2>
+      <h2>Modelos <span class="count" id="models-count"></span>
+        <span class="right">
+          <button id="test-all" title="Lanza una petición real a cada modelo (gasta cuota). De 2 en 2, timeout 120 s.">probar todos</button>
+        </span>
+      </h2>
       <div class="body">
         <table id="models">
           <thead><tr>
             <th>Modelo</th>
             <th class="num">OK</th><th class="num">Fallos</th>
             <th class="num">Éxito</th><th class="num">Media</th><th class="num">Últ. OK</th><th>Estado</th>
+            <th>Prueba</th>
           </tr></thead>
           <tbody></tbody>
         </table>
@@ -185,6 +195,75 @@ const fmtS = (s) => s == null ? "—" : s >= 60 ? `${Math.floor(s/60)}m ${s%60}s
 const fmtNum = (n) => n.toLocaleString("es-ES");
 let auto = true, timer = null, history = JSON.parse(localStorage.getItem("mr-history") || "[]");
 let lastPaused = {}, lastHealth = null;
+const testState = {};           // id -> {status:'run'|'ok'|'err', secs, text, http}
+let modelIds = [], testingAll = false, cancelAll = false;
+
+function testLabel(ts) {
+  if (ts.status === "run") return '<span style="color:var(--muted)">⏳</span>';
+  if (ts.status === "ok") {
+    return `<span style="color:var(--ok)">✓ ${ts.secs.toFixed(1)}s</span>
+            <div class="test-text" title="${(ts.text||"").replace(/"/g,"&quot;")}">${ts.text}</div>`;
+  }
+  return `<span style="color:var(--bad)">✗ ${ts.http || ""}</span>
+          <div class="test-text err" title="${(ts.text||"").replace(/"/g,"&quot;")}">${ts.text}</div>`;
+}
+
+async function testModel(id) {
+  testState[id] = {status: "run"};
+  paintTests();
+  const ctl = new AbortController();
+  const killer = setTimeout(() => ctl.abort(), 120000);
+  const t0 = performance.now();
+  try {
+    const r = await fetch("/v1/chat/completions", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      signal: ctl.signal,
+      body: JSON.stringify({model: id, max_tokens: 16,
+        messages: [{role: "user", content: "Responde solo: ok"}]}),
+    });
+    const secs = (performance.now() - t0) / 1000;
+    const data = await r.json().catch(() => ({}));
+    if (r.ok) {
+      const txt = ((data.choices || [{}])[0].message || {}).content || "";
+      testState[id] = {status: "ok", secs, http: r.status,
+                       text: txt.trim().slice(0, 60) || "(sin texto)"};
+    } else {
+      const err = data.error || {};
+      testState[id] = {status: "err", secs, http: r.status,
+                       text: String(err.message || err.type || "error").slice(0, 90)};
+    }
+  } catch (e) {
+    testState[id] = {status: "err", secs: (performance.now() - t0) / 1000,
+                     text: e.name === "AbortError" ? "timeout 120s" : String(e).slice(0, 60)};
+  } finally {
+    clearTimeout(killer);
+    paintTests();
+  }
+}
+
+// Repinta solo las celdas de prueba (no toca el resto de la tabla).
+function paintTests() {
+  document.querySelectorAll("[data-test]").forEach(el => {
+    const id = el.getAttribute("data-test");
+    const ts = testState[id];
+    el.innerHTML = (ts ? testLabel(ts) : "") +
+      ` <button class="mini" onclick="testModel('${id}')" title="Probar este modelo">▶</button>`;
+  });
+}
+
+async function testAll() {
+  if (testingAll) { cancelAll = true; return; }
+  testingAll = true; cancelAll = false;
+  $("test-all").textContent = "cancelar";
+  $("test-all").classList.add("active");
+  const queue = [...modelIds];
+  await Promise.all(Array.from({length: 2}, async () => {
+    while (queue.length && !cancelAll) await testModel(queue.shift());
+  }));
+  testingAll = false;
+  $("test-all").textContent = "probar todos";
+  $("test-all").classList.remove("active");
+}
 
 async function jget(url) {
   const r = await fetch(url, {cache: "no-store"});
@@ -216,6 +295,8 @@ function row(model, stat, pausedSecs, incapable) {
     <td class="num">${avg == null ? "—" : avg.toFixed(1) + "s"}</td>
     <td class="num" style="color:var(--muted)">${stat.last_ok || "—"}</td>
     <td>${state}</td>
+    <td><span data-test="${model.id}">${testState[model.id] ? testLabel(testState[model.id]) : ""}
+      <button class="mini" onclick="testModel('${model.id}')" title="Probar este modelo">▶</button></span></td>
   </tr>`;
 }
 
@@ -284,6 +365,7 @@ async function refresh() {
 
     // modelos
     const list = models.data.filter(m => !["auto", "kimi", "nemotron", "gemini", "glm"].includes(m.id));
+    modelIds = list.map(m => m.id);
     $("models-count").textContent = `${list.length} modelos`;
     $("models").querySelector("tbody").innerHTML = list
       .sort((a, b) => {
@@ -344,6 +426,7 @@ setInterval(() => {
 }, 1000);
 
 $("refresh").onclick = refresh;
+$("test-all").onclick = testAll;
 $("toggle").onclick = () => {
   auto = !auto;
   $("toggle").classList.toggle("active", auto);

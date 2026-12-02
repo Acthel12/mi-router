@@ -180,6 +180,12 @@ Muestra:
 - **Cadenas de respaldo**: orden de cada categoría con las pausas marcadas.
 - **Configuración**: clasificador, timeouts, cooldown, concurrencia, topes de
   payload por proveedor, log y estado.
+- **Probar modelos**: botón `▶` por modelo y `probar todos`. Lanza una
+  petición real (`Responde solo: ok`, 16 tokens) al ID exacto y muestra
+  `✓ latencia + texto` o el error. "Probar todos" va **de 2 en 2** (para no
+  machacar los free tiers), con timeout de 120 s por modelo y botón de
+  cancelar. **Gasta cuota real.** Los resultados se conservan entre
+  refrescos hasta que vuelves a probar.
 
 Los contadores son los del proceso actual (`/health` → `stats`); se reinician
 si borras `router-state.json`.
