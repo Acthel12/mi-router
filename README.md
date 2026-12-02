@@ -120,9 +120,9 @@ manda la petición a ciegas al primero de la cadena:
   `context_limits`).
 
 OpenCode también recorta el historial antes de enviarlo, según
-`limit.context` de `~/.config/opencode/opencode.jsonc`. Ahora mismo `auto`,
-`kimi`, `nemotron` y `gemini` declaran 131072 y `glm` 1048576; subir esos
-valores permite aprovechar las ventanas mayores del router.
+`limit.context` de `~/.config/opencode/opencode.jsonc`. Ahora `auto`,
+`kimi`, `gemini` y `glm` declaran 1048576, y `nemotron` 262144 (la ventana
+de Nemotron Ultra; si hace falta más, el router salta a Lightning/Gemini).
 
 ### Validación y límites
 

@@ -21,20 +21,20 @@
             "output": ["text"]
           },
           "limit": {
-            "context": 131072,
+            "context": 1048576,
             "output": 32000
           }
         },
         "kimi": {
           "modelID": "kimi",
-          "name": "Kimi K3.1 Pro (lento, forzado)",
+          "name": "Kimi K3.1 Pro (1M, forzado)",
           "capabilities": {
             "tools": true,
             "input": ["text"],
             "output": ["text"]
           },
           "limit": {
-            "context": 131072,
+            "context": 1048576,
             "output": 32000
           }
         },
@@ -47,7 +47,7 @@
             "output": ["text"]
           },
           "limit": {
-            "context": 131072,
+            "context": 262144,
             "output": 32000
           }
         },
@@ -60,7 +60,7 @@
             "output": ["text"]
           },
           "limit": {
-            "context": 131072,
+            "context": 1048576,
             "output": 32000
           }
         },
@@ -82,5 +82,22 @@
   },
 
   "model": "mi-router/auto",
-  "small_model": "google/gemini-3.5-flash-lite"
+  "small_model": "google/gemini-3.5-flash-lite",
+
+  // Búsqueda web local: sin API key ni cuenta. Bing/DDG desde este PC.
+  // Servidor en Python stdlib (~21 MB RSS, 1 hilo):
+  //   ~/.config/opencode/local-search-mcp.py --selftest "consulta"
+  "mcp": {
+    "servers": {
+      "local-search": {
+        "type": "local",
+        "command": ["python3", "-u", "/home/gabrielc/.config/opencode/local-search-mcp.py"],
+        "protocol": "legacy"
+      },
+      "figma": {
+        "type": "remote",
+        "url": "https://mcp.figma.com/mcp"
+      }
+    }
+  }
 }
