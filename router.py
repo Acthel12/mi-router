@@ -332,6 +332,8 @@ def resolve_requested(requested, has_tools=False, vision_needed=False):
     cliente pidio una categoria o un alias, ("modelo", cat, cadena) si pidio
     un modelo exacto, o "desconocido".
     """
+    if not isinstance(requested, str):
+        requested = ""
     req = (requested or "auto").strip()
     if req.lower().startswith("force/"):
         req = req[len("force/"):]
@@ -661,6 +663,8 @@ def reasoning_payload(payload, model):
 def extract_text(messages):
     parts = []
     for msg in messages or []:
+        if not isinstance(msg, dict):
+            continue
         content = msg.get("content")
         if isinstance(content, str):
             parts.append(content)
@@ -683,7 +687,9 @@ def extract_user_text(messages):
 
 
 def message_has_image(msg):
-    content = (msg or {}).get("content")
+    if not isinstance(msg, dict):
+        return False
+    content = msg.get("content")
     if isinstance(content, list):
         for part in content:
             if isinstance(part, dict) and part.get("type") in ("image_url", "image"):
@@ -697,14 +703,14 @@ def has_image(messages):
 
 def latest_user_message(messages):
     for msg in reversed(messages or []):
-        if msg.get("role") == "user":
+        if isinstance(msg, dict) and msg.get("role") == "user":
             return msg
     return None
 
 
 # Palabras que indican que se pregunta por una imagen ya enviada.
 IMAGE_WORDS_RE = re.compile("|".join((
-    r"\bim[áa]genes?\b", r"\bfotos?\b", r"\bcapturas?\b",
+    r"\bim[áa]gen(?:es)?\b", r"\bfotos?\b", r"\bcapturas?\b",
     r"\bpantalla\b", r"\bscreenshots?\b", r"\badjunt[oa]\b",
     r"\bmira\b", r"\bobserva\b", r"\bqué ves\b", r"\bque ves\b",
     r"\bse ve(?:n)?\b", r"\bcolou?r(?:es)?\b",
@@ -838,6 +844,11 @@ def classify_with_llm(text):
             log(f"CLASIFICADOR {model} -> {category} "
                 f"({time.time() - started:.2f}s)")
             return category
+        except ValueError as exc:
+            # Respondio algo que no es una categoria (o JSON roto): el modelo
+            # sigue siendo valido para inferencia, no se pausa.
+            errors.append(f"{model}: {exc}")
+            log(f"CLASIFICADOR {model} respuesta invalida: {exc}")
         except urllib.error.HTTPError as exc:
             detail = ""
             try:
@@ -961,6 +972,12 @@ class RouterHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
+    def send_response(self, code, message=None):
+        # Marca para que el capturador de errores no escriba una segunda
+        # cabecera HTTP sobre una respuesta ya empezada (streams).
+        self._respondido = True
+        super().send_response(code, message)
+
     # ---------------- helpers de respuesta ----------------
 
     def send_json(self, status, obj, extra_headers=None):
@@ -1057,6 +1074,7 @@ class RouterHandler(BaseHTTPRequestHandler):
     # ---------------- POST ----------------
 
     def do_POST(self):
+        self._respondido = False
         begin_request()
         try:
             if _SHUTTING_DOWN.is_set():
@@ -1065,6 +1083,15 @@ class RouterHandler(BaseHTTPRequestHandler):
                                   extra_headers={"Connection": "close"})
                 return
             self._handle_post()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as exc:
+            log(f"ERROR no controlado ({type(exc).__name__}): {exc}")
+            if not getattr(self, "_respondido", False):
+                try:
+                    self.router_error(500, "Error interno del router.")
+                except Exception:
+                    pass
         finally:
             end_request()
 
@@ -1100,8 +1127,32 @@ class RouterHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             self.router_error(400, f"JSON invalido: {exc}")
             return
+        if not isinstance(payload, dict):
+            self.router_error(400, "El cuerpo JSON debe ser un objeto.")
+            return
 
-        messages = payload.get("messages") or []
+        messages = payload.get("messages")
+        if messages is None:
+            messages = []
+        if not isinstance(messages, list) \
+                or any(not isinstance(msg, dict) for msg in messages):
+            self.router_error(400, "messages debe ser una lista de objetos.")
+            return
+
+        for key in ("max_tokens", "max_completion_tokens"):
+            raw_budget = payload.get(key)
+            if raw_budget is None:
+                continue
+            try:
+                budget = int(raw_budget)
+            except (TypeError, ValueError):
+                self.router_error(
+                    400, f"{key} debe ser un numero entero (o -1).")
+                return
+            if budget < -1:
+                self.router_error(
+                    400, f"{key} no puede ser menor que -1.")
+                return
         want_stream = bool(payload.get("stream"))
         has_tools = bool(payload.get("tools"))
         vision_needed = needs_vision(messages)

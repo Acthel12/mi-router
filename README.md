@@ -90,6 +90,17 @@ contenido vacío:
 - En modo normal ya se reintentaba; ahora lo hace con el mismo criterio.
 - `max_tokens: -1` (ilimitado) no se toca.
 
+### Validación y límites
+
+- `messages` debe ser una lista de objetos; otra forma responde `400`.
+- `max_tokens` / `max_completion_tokens` deben ser enteros o `-1`; otro valor
+  responde `400`.
+- `Content-Length` inválido responde `400`, cuerpo vacío `411`, más de 10 MB
+  `413` y JSON roto `400`.
+- Un error no controlado responde `500` en JSON en vez de cortar la conexión.
+- Si el clasificador responde algo que no es una categoría, no se pausa el
+  modelo (sigue sirviendo para inferencia): se usa la clasificación por reglas.
+
 Las credenciales se leen en solo lectura desde
 `~/.local/share/opencode/opencode.db`; no se guardan aquí.
 
