@@ -28,6 +28,7 @@ import json
 import os
 import re
 import signal
+import sys
 import threading
 import time
 import urllib.error
@@ -250,6 +251,112 @@ FALLBACK_ORDER = {
 }
 
 CATEGORIES = ("vision", "codigo", "compleja", "rapida", "general")
+
+# Ventana de contexto (entrada + salida) de cada modelo, verificada contra las
+# APIs en noviembre de 2026. Los desconocidos usan el minimo comun conocido:
+# es preferible omitir un modelo que mandarle una peticion que va a rechazar.
+DEFAULT_CONTEXT_LIMIT = 131072
+CONTEXT_LIMITS = {
+    "google/gemini-3.8-flash": 1048576,
+    "google/gemini-3.5-flash": 1048576,
+    "google/gemini-3.5-flash-lite": 1048576,
+    "nvidia/nvidia/nemotron-3-ultra-550b-a55b": 262144,
+    "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b": 1048576,
+    "nvidia/nvidia/nemotron-3.5-bolt-e4b": 131072,
+    "nvidia/moonshotai/kimi-k3.1-pro": 1048576,
+    "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b": 1048576,
+    "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning": 256000,
+    "nvidia/z-ai/glm-5.3-flash": 1048576,
+    "openrouter/nvidia/nemotron-3.5-super-vl:free": 1000000,
+    "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free": 1000000,
+    "openrouter/baidu/ernie-5.5-flash-preview:free": 1024000,
+    "openrouter/google/gemma-4-26b-a4b-it:free": 262144,
+    "openrouter/google/gemma-4-31b-it:free": 262144,
+    "pollinations/openai-fast": 131072,
+}
+
+# Marcadores con los que los proveedores avisan de que la peticion no cabe.
+# No son fallos del modelo: pausarlo seria castigar a uno sano.
+CONTEXT_ERROR_MARKERS = (
+    "context_length_exceeded",
+    "context length",
+    "context window",
+    "maximum context",
+    "too many tokens",
+    "prompt is too long",
+    "input is too long",
+    "maximum number of tokens",
+    "token limit exceeded",
+)
+
+
+def context_limit(model):
+    """Ventana de contexto del modelo en tokens (conservadora si no se sabe)."""
+    return CONTEXT_LIMITS.get(model, DEFAULT_CONTEXT_LIMIT)
+
+
+def _content_tokens(content):
+    """Estimacion de tokens de un content de mensaje."""
+    if isinstance(content, str):
+        return max(1, len(content) // 3)
+    if not isinstance(content, list):
+        return 0
+    total = 0
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        kind = part.get("type")
+        if kind == "text":
+            total += max(1, len(part.get("text") or "") // 3)
+        elif kind in ("image_url", "image", "input_image"):
+            total += 1600
+        elif kind in ("input_audio", "audio"):
+            total += 1000
+        else:
+            total += 16
+    return total
+
+
+def estimate_tokens(payload):
+    """Estimacion conservadora de entrada + salida de una peticion.
+
+    Usa ~3 caracteres por token (espanol y JSON), 1600 por imagen y suma el
+    presupuesto de salida completo. No busca exactitud: solo evitar mandar la
+    peticion a un modelo cuya ventana es claramente menor.
+    """
+    total = 0
+    for msg in payload.get("messages") or []:
+        if not isinstance(msg, dict):
+            continue
+        total += 8  # rol, separadores y formato
+        total += _content_tokens(msg.get("content"))
+        for tc in msg.get("tool_calls") or []:
+            fn = (tc or {}).get("function") or {}
+            total += len(fn.get("name") or "") // 3
+            total += len(fn.get("arguments") or "") // 3
+    if payload.get("tools"):
+        try:
+            total += len(json.dumps(payload["tools"])) // 3
+        except (TypeError, ValueError):
+            total += 2048
+    salida = token_budget(payload, token_key(payload))
+    if salida is None:
+        salida = 4096
+    elif salida < 0:
+        salida = 8192  # ilimitado: reserva prudente
+    # Los modelos que razonan reciben al menos REASONING_MIN_TOKENS; la
+    # estimacion debe reservarlos aunque el cliente pida menos.
+    salida = max(salida, REASONING_MIN_TOKENS)
+    total += salida
+    return int(total * 1.08) + 32
+
+
+def is_context_error(status, detail):
+    """True si el upstream rechazo la peticion por tamano, no por fallo."""
+    if status not in (400, 413, 422):
+        return False
+    low = (detail or "").lower()
+    return any(marker in low for marker in CONTEXT_ERROR_MARKERS)
 
 # Modelos que gastan parte del presupuesto en razonamiento oculto
 # (reasoning_content). Con un max_tokens bajo terminan sin texto visible.
@@ -516,6 +623,8 @@ def models_list():
         "owned_by": "mi-router",
         "categories": ["auto"],
         "capabilities": {"vision": True, "tools": True},
+        "context": max(context_limit(m) for models in ROUTES.values()
+                       for m in models),
         "paused_seconds": 0,
     }]
     for alias, (cat, models) in FORCED_CHAINS.items():
@@ -527,6 +636,7 @@ def models_list():
             "categories": [cat],
             "capabilities": {"vision": cat == "vision", "tools": True},
             "target": models[0],
+            "context": context_limit(models[0]),
             "paused_seconds": paused_remaining(models[0]),
         })
     for model, cats in categories.items():
@@ -540,6 +650,7 @@ def models_list():
                 "vision": "vision" in cats,
                 "tools": model not in incapable,
             },
+            "context": context_limit(model),
             "paused_seconds": paused_remaining(model),
         })
     return entries
@@ -1055,6 +1166,8 @@ class RouterHandler(BaseHTTPRequestHandler):
                 "fallback_order": FALLBACK_ORDER,
                 "max_pause_wait_seconds": MAX_PAUSE_WAIT,
                 "max_payload_bytes": MAX_PAYLOAD_BYTES,
+                "default_context_limit": DEFAULT_CONTEXT_LIMIT,
+                "context_limits": CONTEXT_LIMITS,
                 "shutdown_grace_seconds": SHUTDOWN_GRACE,
                 "provider_concurrency": PROVIDER_CONCURRENCY,
                 "tool_incapable": sorted(TOOL_INCAPABLE),
@@ -1174,25 +1287,42 @@ class RouterHandler(BaseHTTPRequestHandler):
             chain = candidate_models(category, has_tools)
         self.router_source = source
 
+        estimado = estimate_tokens(payload)
+
         def collect():
-            found, waiting = [], []
+            found, waiting, too_big = [], [], []
             for model, route_cat in chain:
+                limite = context_limit(model)
+                if estimado > limite:
+                    too_big.append({
+                        "model": model,
+                        "estimated_tokens": estimado,
+                        "context_limit": limite,
+                    })
+                    continue
                 left = paused_remaining(model)
                 if left:
                     waiting.append({"model": model, "retry_in": left})
                 else:
                     found.append((model, route_cat))
-            return found, waiting
+            return found, waiting, too_big
 
-        candidates, skipped = collect()
+        candidates, skipped, contexto = collect()
         log(f"POST /v1/chat/completions cat={category} fuente={source} "
             f"stream={want_stream} tools={has_tools} vision={int(vision_needed)} "
-            f"pedido={requested!r} candidatos={len(candidates)}")
+            f"pedido={requested!r} candidatos={len(candidates)} "
+            f"tokens~{estimado}")
+        if contexto:
+            log(f"CONTEXTO estimado~{estimado}: omito {len(contexto)} modelo(s) "
+                f"con ventana menor: "
+                + ", ".join(f"{x['model']} ({x['context_limit']})"
+                            for x in contexto[:5]))
 
         if not candidates:
             # Todos en pausa: esperar al que menos le falta y probarlo igual,
             # en vez de devolver 503 al instante.
-            paused = [(m, c, paused_remaining(m)) for m, c in chain]
+            paused = [(m, c, paused_remaining(m)) for m, c in chain
+                      if estimado <= context_limit(m)]
             paused = [p for p in paused if p[2] > 0]
             if paused:
                 model, route_cat, wait = min(paused, key=lambda p: p[2])
@@ -1200,9 +1330,22 @@ class RouterHandler(BaseHTTPRequestHandler):
                 log(f"Todos en pausa; espero {wait}s y pruebo {model} igual")
                 if wait:
                     time.sleep(wait)
-                candidates, skipped = collect()
+                candidates, skipped, contexto = collect()
                 if not candidates:
                     candidates = [(model, route_cat)]
+            elif contexto:
+                # Ningun modelo de la cadena tiene ventana suficiente.
+                mayor = max(context_limit(m) for m, _ in chain)
+                self.router_error(
+                    400,
+                    "La peticion no cabe en la ventana de contexto de ningun "
+                    "modelo disponible.",
+                    code="context_length_exceeded",
+                    estimated_tokens=estimado,
+                    largest_context_limit=mayor,
+                    omitted=contexto[:8],
+                )
+                return
             else:
                 self.router_error(
                     503,
@@ -1236,6 +1379,20 @@ class RouterHandler(BaseHTTPRequestHandler):
                     except Exception:
                         pass
                     low = detail.lower()
+                    if is_context_error(exc.code, detail):
+                        # La peticion no cabe: el modelo esta sano. No se
+                        # pausa; se prueba el siguiente de la cadena.
+                        log(f"CONTEXTO {model}: el upstream dice que no cabe "
+                            f"(estimado~{estimado}); no se pausa")
+                        record_stat(model, False, time.time() - started,
+                                    "context_length_exceeded")
+                        errors.append({
+                            "model": model,
+                            "status": exc.code,
+                            "error": "context_length_exceeded",
+                            "detail": detail[:300],
+                        })
+                        continue
                     if has_tools and exc.code in (400, 404, 422) \
                             and ("tool" in low or "function" in low):
                         mark_tool_incapable(model, detail)
@@ -1281,6 +1438,20 @@ class RouterHandler(BaseHTTPRequestHandler):
             finally:
                 if sem and acquired:
                     sem.release()
+
+        if errors and all(e.get("error") == "context_length_exceeded"
+                          for e in errors):
+            mayor = max(context_limit(m) for m, _ in chain)
+            self.router_error(
+                400,
+                "Ningun modelo disponible pudo aceptar la peticion por "
+                "tamano de contexto.",
+                code="context_length_exceeded",
+                estimated_tokens=estimado,
+                largest_context_limit=mayor,
+                attempts=errors,
+            )
+            return
 
         self.router_error(
             502,
@@ -1488,9 +1659,28 @@ class RouterHandler(BaseHTTPRequestHandler):
         return True
 
 
+class RouterHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer que no imprime tracebacks si el cliente corta.
+
+    Un cliente que abre el socket y lo cierra sin enviar la linea de peticion
+    provoca ConnectionResetError dentro de socketserver, antes de llegar al
+    handler. No es un fallo del router y no debe llenar el journal.
+    """
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError,
+                            ConnectionAbortedError)):
+            log(f"Cliente desconectado antes de la peticion "
+                f"({type(exc).__name__})")
+            return
+        super().handle_error(request, client_address)
+
+
 def main():
     load_state()
-    server = ThreadingHTTPServer((HOST, PORT), RouterHandler)
+    server = RouterHTTPServer((HOST, PORT), RouterHandler)
     server.daemon_threads = True
     log(f"Router escuchando en http://{HOST}:{PORT}")
     log(f"  gemini    -> {GEMINI_BASE} "

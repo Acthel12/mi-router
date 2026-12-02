@@ -90,6 +90,31 @@ contenido vacío:
 - En modo normal ya se reintentaba; ahora lo hace con el mismo criterio.
 - `max_tokens: -1` (ilimitado) no se toca.
 
+### Ventanas de contexto
+
+Los modelos tienen ventanas muy distintas (131k, 262k, 1M). El router no
+manda la petición a ciegas al primero de la cadena:
+
+- Conoce la ventana de cada modelo (`CONTEXT_LIMITS`) y estima la petición de
+  forma conservadora: ~3 caracteres por token, 1600 por imagen, el JSON de
+  `tools` y el presupuesto de salida completo (mínimo 2048 si el modelo
+  razona; 8192 si `max_tokens` es `-1`).
+- Omite los modelos cuya ventana es menor que la estimación y prueba el
+  siguiente. Lo registra como `CONTEXTO ... omito N modelo(s)`.
+- Si ningún modelo de la cadena tiene ventana suficiente, responde `400` con
+  `code: context_length_exceeded`, `estimated_tokens` y
+  `largest_context_limit`, sin llamar a ningún proveedor.
+- Si un proveedor rechaza por contexto aunque la estimación dijera que cabía,
+  el modelo **no se pausa** (está sano): se prueba el siguiente. Si todos
+  fallan solo por contexto, el `400` es claro en vez de un `502`.
+- `/v1/models` y `/health` exponen la ventana (`context` y
+  `context_limits`).
+
+OpenCode también recorta el historial antes de enviarlo, según
+`limit.context` de `~/.config/opencode/opencode.jsonc`. Ahora mismo `auto`,
+`kimi`, `nemotron` y `gemini` declaran 131072 y `glm` 1048576; subir esos
+valores permite aprovechar las ventanas mayores del router.
+
 ### Validación y límites
 
 - `messages` debe ser una lista de objetos; otra forma responde `400`.
