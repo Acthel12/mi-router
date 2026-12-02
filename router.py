@@ -140,6 +140,21 @@ MAX_PAUSE_WAIT = int(os.environ.get("ROUTER_MAX_PAUSE_WAIT", "10"))
 MAX_PAYLOAD_BYTES = int(os.environ.get("ROUTER_MAX_PAYLOAD_BYTES",
                                        str(50 * 1024 * 1024)))
 
+# Limite de cuerpo por proveedor (bytes). Medidos o documentados:
+# Google 100 MB, NVIDIA ~25 MB, OpenRouter >=50 MB, Pollinations 16k chars.
+# Si el cuerpo no cabe en un proveedor, el router prueba el siguiente en vez
+# de enviarlo y comerse un 413.
+PROVIDER_MAX_PAYLOAD = {
+    "google": int(os.environ.get("ROUTER_MAX_PAYLOAD_GOOGLE",
+                                 str(100 * 1024 * 1024))),
+    "nvidia": int(os.environ.get("ROUTER_MAX_PAYLOAD_NVIDIA",
+                                 str(25 * 1024 * 1024))),
+    "openrouter": int(os.environ.get("ROUTER_MAX_PAYLOAD_OPENROUTER",
+                                     str(50 * 1024 * 1024))),
+    "pollinations": int(os.environ.get("ROUTER_MAX_PAYLOAD_POLLINATIONS",
+                                       "16000")),
+}
+
 # Segundos que se esperan a las peticiones en curso al apagar (SIGTERM).
 SHUTDOWN_GRACE = int(os.environ.get("ROUTER_SHUTDOWN_GRACE", "30"))
 
@@ -634,6 +649,7 @@ def models_list():
         "capabilities": {"vision": True, "tools": True},
         "context": max(context_limit(m) for models in ROUTES.values()
                        for m in models),
+        "max_payload_bytes": MAX_PAYLOAD_BYTES,
         "paused_seconds": 0,
     }]
     for alias, (cat, models) in FORCED_CHAINS.items():
@@ -646,6 +662,7 @@ def models_list():
             "capabilities": {"vision": cat == "vision", "tools": True},
             "target": models[0],
             "context": context_limit(models[0]),
+            "max_payload_bytes": provider_payload_limit(models[0]),
             "paused_seconds": paused_remaining(models[0]),
         })
     for model, cats in categories.items():
@@ -660,6 +677,7 @@ def models_list():
                 "tools": model not in incapable,
             },
             "context": context_limit(model),
+            "max_payload_bytes": provider_payload_limit(model),
             "paused_seconds": paused_remaining(model),
         })
     return entries
@@ -1026,6 +1044,16 @@ def split_model(model):
     raise ValueError(f"Modelo sin proveedor conocido: {model}")
 
 
+def provider_payload_limit(model):
+    """Mayor cuerpo que acepta el proveedor de ese modelo (sin pasar el router)."""
+    try:
+        kind = split_model(model)[2]
+    except ValueError:
+        return MAX_PAYLOAD_BYTES
+    return min(MAX_PAYLOAD_BYTES,
+               PROVIDER_MAX_PAYLOAD.get(kind, MAX_PAYLOAD_BYTES))
+
+
 def upstream_headers(kind):
     if kind == "pollinations":
         # Sin API key; solo el tipo de contenido.
@@ -1175,6 +1203,7 @@ class RouterHandler(BaseHTTPRequestHandler):
                 "fallback_order": FALLBACK_ORDER,
                 "max_pause_wait_seconds": MAX_PAUSE_WAIT,
                 "max_payload_bytes": MAX_PAYLOAD_BYTES,
+                "provider_max_payload": PROVIDER_MAX_PAYLOAD,
                 "default_context_limit": DEFAULT_CONTEXT_LIMIT,
                 "context_limits": CONTEXT_LIMITS,
                 "shutdown_grace_seconds": SHUTDOWN_GRACE,
@@ -1299,7 +1328,7 @@ class RouterHandler(BaseHTTPRequestHandler):
         estimado = estimate_tokens(payload)
 
         def collect():
-            found, waiting, too_big = [], [], []
+            found, waiting, too_big, too_heavy = [], [], [], []
             for model, route_cat in chain:
                 limite = context_limit(model)
                 if estimado > limite:
@@ -1309,29 +1338,44 @@ class RouterHandler(BaseHTTPRequestHandler):
                         "context_limit": limite,
                     })
                     continue
+                tope = provider_payload_limit(model)
+                if length > tope:
+                    too_heavy.append({
+                        "model": model,
+                        "provider": split_model(model)[2],
+                        "payload_bytes": length,
+                        "provider_limit": tope,
+                    })
+                    continue
                 left = paused_remaining(model)
                 if left:
                     waiting.append({"model": model, "retry_in": left})
                 else:
                     found.append((model, route_cat))
-            return found, waiting, too_big
+            return found, waiting, too_big, too_heavy
 
-        candidates, skipped, contexto = collect()
+        candidates, skipped, contexto, pesados = collect()
         log(f"POST /v1/chat/completions cat={category} fuente={source} "
             f"stream={want_stream} tools={has_tools} vision={int(vision_needed)} "
             f"pedido={requested!r} candidatos={len(candidates)} "
-            f"tokens~{estimado}")
+            f"tokens~{estimado} bytes={length}")
         if contexto:
             log(f"CONTEXTO estimado~{estimado}: omito {len(contexto)} modelo(s) "
                 f"con ventana menor: "
                 + ", ".join(f"{x['model']} ({x['context_limit']})"
                             for x in contexto[:5]))
+        if pesados:
+            log(f"PAYLOAD {length} bytes: omito {len(pesados)} modelo(s) cuyo "
+                f"proveedor acepta menos: "
+                + ", ".join(f"{x['model']} ({x['provider_limit']})"
+                            for x in pesados[:5]))
 
         if not candidates:
             # Todos en pausa: esperar al que menos le falta y probarlo igual,
             # en vez de devolver 503 al instante.
             paused = [(m, c, paused_remaining(m)) for m, c in chain
-                      if estimado <= context_limit(m)]
+                      if estimado <= context_limit(m)
+                      and length <= provider_payload_limit(m)]
             paused = [p for p in paused if p[2] > 0]
             if paused:
                 model, route_cat, wait = min(paused, key=lambda p: p[2])
@@ -1339,7 +1383,7 @@ class RouterHandler(BaseHTTPRequestHandler):
                 log(f"Todos en pausa; espero {wait}s y pruebo {model} igual")
                 if wait:
                     time.sleep(wait)
-                candidates, skipped, contexto = collect()
+                candidates, skipped, contexto, pesados = collect()
                 if not candidates:
                     candidates = [(model, route_cat)]
             elif contexto:
@@ -1353,6 +1397,18 @@ class RouterHandler(BaseHTTPRequestHandler):
                     estimated_tokens=estimado,
                     largest_context_limit=mayor,
                     omitted=contexto[:8],
+                )
+                return
+            elif pesados:
+                # Ningun modelo de la cadena acepta un cuerpo tan grande.
+                self.router_error(
+                    413,
+                    f"El payload pesa {length} bytes y ningun modelo "
+                    f"disponible acepta ese tamano.",
+                    code="payload_too_large",
+                    payload_bytes=length,
+                    provider_limits=PROVIDER_MAX_PAYLOAD,
+                    omitted=pesados[:8],
                 )
                 return
             else:
@@ -1704,6 +1760,8 @@ def main():
     log(f"  cooldown  -> {COOLDOWN}s (max {MAX_COOLDOWN}s)")
     log(f"  timeout modelos -> {REQUEST_TIMEOUT}s")
     log(f"  concurrencia -> {PROVIDER_CONCURRENCY}")
+    log(f"  payload max -> router {MAX_PAYLOAD_BYTES}; "
+        + ", ".join(f"{k} {v}" for k, v in PROVIDER_MAX_PAYLOAD.items()))
     log(f"  log -> {LOG_PATH} (rota a {LOG_MAX_BYTES} bytes, "
         f"{LOG_BACKUPS} backups)")
     log(f"  estado -> {STATE_PATH}")

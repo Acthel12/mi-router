@@ -77,6 +77,9 @@ Se mira la última entrada, no todo el historial:
 - `ROUTER_PORT` (4000), `ROUTER_HOST` (127.0.0.1)
 - `ROUTER_LOG`, `ROUTER_STATE` (por defecto junto al script)
 - `ROUTER_MAX_PAYLOAD_BYTES` (50 MB)
+- `ROUTER_MAX_PAYLOAD_GOOGLE` (100 MB), `ROUTER_MAX_PAYLOAD_NVIDIA` (25 MB),
+  `ROUTER_MAX_PAYLOAD_OPENROUTER` (50 MB),
+  `ROUTER_MAX_PAYLOAD_POLLINATIONS` (16 000 bytes)
 - `ROUTER_SHUTDOWN_GRACE` (30 s)
 - `ROUTER_CLASSIFIER_MODEL`, `ROUTER_CLASSIFIER_FALLBACK`
 - `ROUTER_CONCURRENCY_GOOGLE|NVIDIA|OPENROUTER|POLLINATIONS`
@@ -134,6 +137,26 @@ de Nemotron Ultra; si hace falta más, el router salta a Lightning/Gemini).
 - Un error no controlado responde `500` en JSON en vez de cortar la conexión.
 - Si el clasificador responde algo que no es una categoría, no se pausa el
   modelo (sigue sirviendo para inferencia): se usa la clasificación por reglas.
+
+### Límite de payload por proveedor
+
+Cada proveedor corta el cuerpo a un tamaño distinto. El router no le envía
+un cuerpo que su proveedor vaya a rechazar: salta al siguiente modelo de la
+cadena y lo anota en el log como `PAYLOAD`. Si ningún modelo de la cadena
+acepta el tamaño, responde `413` con `code: payload_too_large`.
+
+| Proveedor | Tope | Origen |
+|---|---|---|
+| Google (Gemini) | 100 MB | documentado (50 MB si es PDF) |
+| NVIDIA NIM | 25 MB | medido: 25 MB OK, 25,3 MB rechazado |
+| OpenRouter | 50 MB | verificado con 50 MB |
+| Pollinations | 16 000 bytes | documentado (~16 000 caracteres de prompt) |
+| Router | 50 MB | `ROUTER_MAX_PAYLOAD_BYTES` |
+
+El tope efectivo de Gemini y OpenRouter es 50 MB porque el router no acepta
+más; se puede subir `ROUTER_MAX_PAYLOAD_BYTES` si hace falta. Los topes por
+proveedor se exponen en `/health` (`provider_max_payload`) y por modelo en
+`/v1/models` (`max_payload_bytes`).
 
 Las credenciales se leen en solo lectura desde
 `~/.local/share/opencode/opencode.db`; no se guardan aquí.
