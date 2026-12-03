@@ -71,6 +71,10 @@ Se mira la última entrada, no todo el historial:
   `pantalla`, "qué ves"…), se queda en `vision`.
 - Un modelo forzado que no ve imágenes (`kimi`, `nemotron`) usa los visuales de
   su cadena; si no tiene, la ruta de `vision`.
+- Si el turno vuelve a un modelo sin visión, la imagen se **omite del cuerpo**
+  antes de enviarlo (el texto se conserva). Así el proveedor no rechaza la
+  petición entera con `multimodal processing is not enabled` o `No endpoints
+  found that support image input`.
 
 ## Configuración por entorno
 

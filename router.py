@@ -799,6 +799,27 @@ def reasoning_payload(payload, model):
     return fixed
 
 
+def upstream_payload_for(payload, model):
+    """Cuerpo para un modelo concreto: sin imagenes si el modelo no ve.
+
+    OpenCode reenvia el historial completo en cada turno, incluida la imagen
+    de un mensaje anterior. Mandarsela a un modelo de texto hace que el
+    proveedor rechace la peticion entera ("multimodal processing is not
+    enabled", "No endpoints found that support image input"). Se omite solo
+    la imagen; el texto de la conversacion se conserva.
+    """
+    body = reasoning_payload(payload, model)
+    if model in VISION_MODELS:
+        return body
+    messages = body.get("messages")
+    if not has_image(messages):
+        return body
+    body = dict(body)
+    body["messages"] = strip_images(messages)
+    log(f"IMAGEN omitida para {model} (modelo sin vision)")
+    return body
+
+
 def extract_text(messages):
     parts = []
     for msg in messages or []:
@@ -831,13 +852,34 @@ def message_has_image(msg):
     content = msg.get("content")
     if isinstance(content, list):
         for part in content:
-            if isinstance(part, dict) and part.get("type") in ("image_url", "image"):
+            if isinstance(part, dict) and part.get("type") in (
+                    "image_url", "image", "input_image"):
                 return True
     return False
 
 
 def has_image(messages):
     return any(message_has_image(msg) for msg in messages or [])
+
+
+def strip_images(messages):
+    """Copia de los mensajes sin imagenes, para modelos que no ven."""
+    clean = []
+    for msg in messages or []:
+        if not isinstance(msg, dict) or not message_has_image(msg):
+            clean.append(msg)
+            continue
+        content = msg.get("content")
+        parts = [part for part in content
+                 if not (isinstance(part, dict)
+                         and part.get("type") in ("image_url", "image",
+                                                  "input_image"))]
+        if not parts:
+            parts = [{"type": "text", "text": "[imagen omitida]"}]
+        copy = dict(msg)
+        copy["content"] = parts
+        clean.append(copy)
+    return clean
 
 
 def latest_user_message(messages):
@@ -1455,7 +1497,7 @@ class RouterHandler(BaseHTTPRequestHandler):
                                "error": "limite de concurrencia del proveedor"})
                 continue
             try:
-                upstream_payload = reasoning_payload(payload, model)
+                upstream_payload = upstream_payload_for(payload, model)
                 try:
                     resp = upstream_call(model, upstream_payload)
                 except urllib.error.HTTPError as exc:
